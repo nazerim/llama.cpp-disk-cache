@@ -21,7 +21,7 @@ Apart from the two items under Local changes, nothing is modified, so the compar
 ### Local changes
 
 1. **Merge commit `a55ad3fe1`, conflict resolution (3 files).** Causes: `52975342` (#32434) and `82dd9704` (#28992). Rule: keep both master's `prompt.lora` and the PR's `lora_changed`; disk lookup runs at the top of master's `load`. Read it with `git show --cc a55ad3fe1`.
-2. **Commit `e99ebe6eb` "server : disk cache: keep the startup lora config with disk entries".** Disk entries get the startup lora config on load, and states whose lora differs from it are not saved (a context shift resets `lora_changed` but not `prompt.lora`). Both matter only with LoRA adapters; this deployment runs none.
+2. **Commit `e99ebe6eb` "server : disk cache: keep the startup lora config with disk entries".** Disk entries get the startup lora config on load, and states whose lora differs from it are not saved (a context shift resets `lora_changed` but not `prompt.lora`). Both matter only with LoRA adapters; this deployment runs none. A follow-up commit keeps `lora_changed` across a context shift, so a prompt that went A -> B -> A is still not saved.
 
 Known, not fixed:
 
@@ -42,7 +42,7 @@ the maintainer's replacement, #32303, until it merges. Branch `disk-cache-patch`
 
 * **Master moved, PR unchanged**: `git fetch upstream master`, `git switch disk-cache-32303`, `git merge --no-ff upstream/master`, rebuild and re-check, push (fast-forward).
 * **PR got new commits on top (no rewrite)**: fetch `refs/pull/32303/head` into `upstream-pr/32303`, check that the old PR head is an ancestor of it, `git merge --no-ff upstream-pr/32303`, rebuild and re-check, push.
-* **PR force-pushed / rebased** [ASK]: back up the branch on origin first, compare with `range-diff`, rebuild on a side branch, review every replayed hunk of the conflict resolution, re-apply `e99ebe6eb` (or drop it if upstream now covers the same case) and this file, push with `--force-with-lease`. If the lease fails, someone else moved the branch: stop.
+* **PR force-pushed / rebased** [ASK]: back up the branch on origin first, compare with `range-diff`, rebuild on a side branch, review every replayed hunk of the conflict resolution, re-apply the two local fix commits (or drop it if upstream now covers the same case) and this file, push with `--force-with-lease`. If the lease fails, someone else moved the branch: stop.
 * **PR merged upstream**: stop carrying. Final tag on the branch; the Windows build moves to a plain master build. No branch deletion.
 
 ## Build recipe that is known to work (Windows, RTX 3080 + RTX 5070 Ti)

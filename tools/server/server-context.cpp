@@ -3847,8 +3847,11 @@ private:
 
                     new_tokens.resize(slot.prompt.tokens.size() - n_discard);
 
+                    const bool lora_changed = slot.prompt.lora_changed;
+
                     slot.prompt.clear();
                     slot.prompt.tokens.insert(new_tokens);
+                    slot.prompt.lora_changed = lora_changed; // the kept tokens may come from another lora config
                 }
 
                 slot.truncated = true;
