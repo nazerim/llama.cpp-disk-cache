@@ -1660,6 +1660,7 @@ private:
 
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base), limit_size, mctx != nullptr);
+                prompt_cache->disk->lora = lora_init;
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");

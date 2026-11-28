@@ -473,6 +473,7 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         read_bytes(in, tokens_data.data(), header.size_tokens);
 
         res.prompt.tokens = server_tokens::deserialize(tokens_data, has_mtmd);
+        res.prompt.lora = lora;
 
         if (res.prompt.tokens.size() != it->n_tokens || res.prompt.tokens.get_hash(it->n_tokens) != it->hash) {
             throw std::runtime_error("the tokens do not match the hash");
@@ -694,7 +695,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 }
 
 void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
-    if (!disk || state.prompt.lora_changed) {
+    if (!disk || state.prompt.lora_changed || !are_lora_equal(state.prompt.lora, disk->lora)) {
         return;
     }
 

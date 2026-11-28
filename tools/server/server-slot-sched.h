@@ -109,6 +109,9 @@ struct server_prompt_cache_disk {
     // limit_size: in bytes, 0 = no limit
     server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd);
 
+    // the lora config at startup, the only one that is saved to and loaded from the disk
+    std::vector<common_adapter_lora_info> lora;
+
     // the files as of the last operation, another server can change them at any time
     const std::list<server_prompt_cache_disk_entry> & get_entries() const { return entries; }
 
