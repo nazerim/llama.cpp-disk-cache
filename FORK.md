@@ -13,7 +13,8 @@ verbatim on top of the commit it was written against.
 |---|---|
 | base commit | `911f6cdc8ab8a530b2bee09ee61471a6f3178eeb` (master, 2026-09-18) |
 | patch source | https://github.com/ggml-org/llama.cpp/pull/28092.diff |
-| patch status upstream | **open, unmerged, zero reviews**, `mergeable_state: blocked`, last updated 2026-09-14 |
+| patch status upstream | **closed, not merged** (2026-11-15, by `ngxson`); superseded by #32303 (see below) |
+| patch revision | PR head `f2431a23a` (2026-09-14, the `--cache-disk` -> `--cache-dir` rename); re-checked 2026-11-28, fork diff equals the final PR diff |
 | diff applied | 8 files, +1,706/-71 as published (+1,354/-71 net of context in `git apply --stat`) |
 | new flags | `--cache-dir PATH`, `--cache-dir-max N` (MiB; -1 unlimited, 0 disable) |
 
@@ -25,7 +26,33 @@ Nothing else is modified. No local fixups, no reformatting, no extra features �
 Stock llama.cpp has no disk tier for the prompt cache: `-cram` is RAM-only, and on overflow
 entries are dropped, never spilled. Automatic disk persistence was requested upstream in
 #17107 and **closed as not planned**; #20697 asks for it again and #28092 implements it. We
-need it, so we carry it as a branch until it merges (or does not).
+need it, so we carry it as a branch.
+
+### Upstream status (checked 2026-11-28)
+
+#28092 will not merge. `ngxson` said on 2026-09-02 that they had their own version and would not review it, and closed it on 2026-11-15: "we will go with the running hash impl instead". The replacement is:
+
+* #32154 "server: refactor, add server_slot_sched, prompt running hash" - **merged** 2026-11-15. This is the base #32303 builds on.
+* #32303 "server: implement disk cache" (`ngxson`) - **open**, no reviews yet, +1,284/-28 in 13 files. It says "Supersede #28092".
+
+#32303 is a different design, not a rebase of ours:
+
+| | this fork (#28092) | #32303 |
+|---|---|---|
+| flags | `--cache-dir PATH`, `--cache-dir-max N` | `-cdisk, --cache-disk PATH`, `--cache-disk-max-size N` (MiB, -1 no limit) |
+| RAM cache | replaced (no tiering) | required; disk is a tier under `--cache-ram`, gets what RAM drops |
+| save at shutdown/sleep | no | yes, idle slots included (a killed server still loses RAM-only prompts) |
+| shared directory | second instance deletes the first's entries | supported; servers take turns on file access, max size applies to all |
+| eviction | - | least recently used files first |
+| metrics | - | `llamacpp:prompt_cache_disk_*` counters |
+| state | - | marked experimental, file format can change |
+
+Plan: keep this branch as-is (frozen on `911f6cd`) for the Windows build in use. Do not rebase #28092 onto current master; it touches the same files as #32154. When #32303 merges, move to upstream and drop this branch. The cache dirs are not compatible, so they must be rebuilt.
+
+Known problems reported on #28092 that also apply here (not fixed in this branch):
+
+* macOS/libc++ build break: `file_clock` rep is `__int128` in `server_prompt_cache_key_add_file` (fix in yitizi/llama.cpp#1, not in the PR). Does not affect the MSVC build.
+* Kernel livelock while saving: state is written from the GPU straight into a `MAP_SHARED` file mapping. Reported on ROCm and on Vulkan (RDNA3), during generation. Not seen here on CUDA/Windows.
 
 ## Build recipe that is known to work (Windows, RTX 3080 + RTX 5070 Ti)
 
@@ -99,7 +126,8 @@ Limits found by reading and by being bitten:
 ## Related upstream items
 
 * #17107 — KV persistence to disk; **closed, not planned** (2025-11-08 → 2026-03-04).
-* #20697 — open feature request for `--cache-disk`; #28092 closes it.
-* #26004 — "preserve context checkpoints across slot save/restore"; the **same class of bug** in
-  the older `--slot-save-path` path. It no longer applies to current master (stale, not a
-  conflict) and the disk tier does not need it.
+* #20697 - feature request for `--cache-disk`; **closed, not planned** by the stale bot (2026-11-07).
+* #26004 - "preserve context checkpoints across slot save/restore"; the **same class of bug** in the older `--slot-save-path` path. **Merged** 2026-10-08, after our base, so it is not in this branch. The disk tier does not need it.
+* #28092 - the PR this branch carries; **closed, not merged** (2026-11-15).
+* #32154 - slot scheduler + prompt running hash; **merged** 2026-11-15.
+* #32303 - upstream disk cache (`--cache-disk`), supersedes #28092; **open** as of 2026-11-28.
