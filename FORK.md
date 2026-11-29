@@ -59,7 +59,10 @@ cmake --build build-cuda --config Release --target llama-server -j 10      # ~14
 set(CMAKE_CUDA_ARCHITECTURES "86;120a" CACHE STRING "cuda archs" FORCE)
 set(CMAKE_CUDA_COMPILER "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.4/bin/nvcc.exe"
     CACHE FILEPATH "nvcc" FORCE)
+set(GGML_CUDA_FA_QUANTS "q4_0-q4_0;q8_0-q8_0;q8_0-q4_0;f16-f16;bf16-bf16;f8_e4m3-f8_e4m3" CACHE STRING "fa quants" FORCE)
 ```
+
+`q8_0-q4_0` is not in the default list. Without it, K=q8_0 with V=q4_0 runs on a slow f16 path and logs a warning.
 
 Four things that cost time to discover, all verified on the box described above:
 
@@ -80,23 +83,19 @@ installing it cannot disturb driver settings.
 * **NVML (#30672)**: `nvml.h` comes from the CUDA 13.4 toolkit, `nvml.dll` is loaded at run time from System32 by the driver; nothing new to link or stage.
 * **Version string**: `git archive` exports have no `.git`, so `--version` prints `commit unknown`; the export carries `FORK-COMMIT.txt`.
 
-## Measured behaviour (placeholder, to be filled from the measurement run)
+## Measured behaviour
 
-| prompt | cold prefill | entry size | save (when) | load after restart | reused tokens |
-|---|---|---|---|---|---|
-| ~700 tok | TBD | TBD | TBD (flush at stop) | TBD | TBD |
-| ~10k tok | TBD | TBD | TBD | TBD | TBD |
-| ~30k tok | TBD | TBD | TBD | TBD | TBD |
-| image prompt | TBD | TBD | TBD | TBD | TBD |
-| 77k / 102k real sessions | TBD | TBD | TBD | TBD | TBD |
+Qwen3.8-27B, 262144 context, ~150k-token prompt, `--cache-ram 32768`, `-ctxcp 12 -cms 16384`, K/V `q8_0`, MTP draft (2026-11-29):
 
-Also to measure:
+| | Q5_K_M | Q4_K_XL |
+|---|---|---|
+| first request | 172 s | 152 s |
+| same prompt after a restart | 10.2 s | 9.3 s |
+| tokens reused | 149,987 | 149,987 |
 
-* shutdown flush time at `--cache-ram 32768`: TBD
-* eviction save with `--cache-ram 8192`: TBD
-* killed-process loss (expected: RAM-only entries lost): TBD
+The entry is written at shutdown (CTRL_BREAK), about 5.8 GiB, and the stop took about 10 s. Not measured: ~250k entries, image prompts, eviction save, loss after a kill.
 
-State setup: `--cache-ram 32768 --cache-disk ... -ctxcp 12 -cms 16384`, KV `q8_0`, MTP draft.
+Serving profiles and speed tables: `win/PROFILES.md` in https://github.com/nazerim/ModelServe.
 
 ## Limits
 
