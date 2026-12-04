@@ -457,6 +457,15 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
     char * src0_ddc = (char *) src0->data;
     char * src1_ddc = (char *) src1->data;
 
+    // KV streaming (LLAMA_KV_STREAM): the source can be a view into the per-device pinned-host streamed-KV
+    //   buffer (the scheduler binds such copies to the owning device). A pinned-host pointer is not a
+    //   device pointer, so the hardcoded device-to-device kind below would be rejected for it: use an
+    //   explicit host-to-device copy for streamed sources. All other copies keep their current kind.
+    const ggml_backend_buffer_t src0_buf = src0->view_src ? src0->view_src->buffer : src0->buffer;
+    const cudaMemcpyKind cpy_kind = src0_buf != nullptr && ggml_backend_buft_is_cuda_kv_stream(ggml_backend_buffer_get_type(src0_buf))
+        ? cudaMemcpyHostToDevice
+        : cudaMemcpyDeviceToDevice;
+
     const bool contiguous_srcs = ggml_is_contiguous(src0) && ggml_is_contiguous(src1);
     const bool can_be_transposed = nb01 == (int64_t)ggml_element_size(src0) &&
         src0->ne[3] == 1 && nb02 == ne00 * ne01 * (int64_t)ggml_element_size(src0) &&
@@ -472,11 +481,11 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         } else
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
         {
-            CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
+            CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cpy_kind, main_stream));
         }
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
         CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
-                                     mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
+                                     mc_width, mc_height, cpy_kind, main_stream));
     } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F8_E4M3) {
         ggml_cpy_scalar_cuda<uint8_t, uint8_t>
             (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);

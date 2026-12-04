@@ -1865,7 +1865,9 @@ static const char * ggml_backend_cuda_kv_stream_buffer_type_get_name(ggml_backen
     GGML_UNUSED(buft);
 }
 
-static bool ggml_backend_buft_is_cuda_kv_stream(ggml_backend_buffer_type_t buft) {
+// not static: cpy.cu (declared in cpy.cuh) needs it to issue host-to-device copies when the source of a
+//   contiguous/dup copy is the streamed-KV buffer (see ggml_cuda_cpy)
+bool ggml_backend_buft_is_cuda_kv_stream(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_kv_stream_buffer_type_get_name;
 }
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -21,6 +22,45 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
         throw std::runtime_error(format("%s has %u entries, but at least %u are required",
                                         ml.llm_kv(kid).c_str(), n_arr, n_min));
     }
+}
+
+// KV streaming (LLAMA_KV_STREAM): true when the tensor lives in a CUDA device's dedicated streamed-KV buffer
+//   (pinned host memory owned by that device, allocated by llama-kv-cache.cpp). The buffer type is resolved
+//   through the backend registry the same way it is at allocation, so this file does not link ggml-cuda.
+//   At graph-build time a view owns no buffer yet (ggml_backend_view_init assigns it only at sched alloc),
+//   so the cache tensor is reached through view_src. Always false when LLAMA_KV_STREAM is unset, because
+//   no streamed buffer exists then.
+static bool llama_kv_is_streamed_tensor(const ggml_tensor * t) {
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+
+    if (buf == nullptr) {
+        return false;
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+
+    if (dev == nullptr) {
+        return false;
+    }
+
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg == nullptr) {
+        return false;
+    }
+
+    auto * fn = (ggml_backend_buffer_type_t (*)(int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_stream_buffer_type");
+    if (fn == nullptr) {
+        return false;
+    }
+
+    for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+        if (ggml_backend_reg_dev_get(reg, i) == dev) {
+            return fn((int) i) == buft;
+        }
+    }
+
+    return false;
 }
 
 void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
@@ -997,6 +1037,47 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+
+    // [KV streaming prototype, stage B] prefill staging: when the attention K/V live in the pinned-host
+    //   streamed-KV buffer (LLAMA_KV_STREAM=1), also setting LLAMA_KV_STREAM_STAGE=1 materializes this
+    //   ubatch's K/V window into the owning GPU's compute buffer, so FlashAttention reads it from VRAM
+    //   once per prefill instead of over PCIe per tile. The gate keeps the change minimal and provably
+    //   layout-preserving: FA path (attn_v_trans is !flash_attn, so the v view is untransposed - the
+    //   v->nb[1] <= v->nb[2] check guards it anyway), f16 K/V (the only types stage A streams), single
+    //   stream, n_tokens >= 32 (decode unchanged), and the buffer actually being streamed. Either env var
+    //   unset => behaviour identical to before.
+    static const bool kv_stream_stage = []() {
+        const char * env_stream = getenv("LLAMA_KV_STREAM");
+        const char * env_stage  = getenv("LLAMA_KV_STREAM_STAGE");
+        return env_stream != nullptr && atoi(env_stream) != 0 && env_stage != nullptr && atoi(env_stage) != 0;
+    }();
+
+    if (kv_stream_stage && cparams.flash_attn && n_tokens >= 32 && k->ne[3] == 1 &&
+            k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && v->nb[1] <= v->nb[2] &&
+            llama_kv_is_streamed_tensor(k) && llama_kv_is_streamed_tensor(v)) {
+        static bool kv_stream_stage_logged = false;
+        if (!kv_stream_stage_logged) {
+            kv_stream_stage_logged = true;
+            LLAMA_LOG_INFO("%s: KV streaming stage B: staging streamed K/V into the owning GPU's compute buffer (n_tokens = %d)\n",
+                    __func__, (int) n_tokens);
+        }
+
+        // ggml_cont keeps ne and returns dense nb, so build_attn_mha sees the same logical tensors: its
+        //   v->nb[1] > v->nb[2] check stays false, the permute(0, 2, 1, 3) and the n_stream/kv-window views
+        //   derived below are unchanged, and the kq_mask over k->ne[3] == 1 keeps its shape. The DUP nodes
+        //   are scheduled on the streamed buffer's owning CUDA device only (stage A's supports_buft binds
+        //   that buffer type to its owner and the sched never places a node whose src buffer it rejects on
+        //   another backend nor on CPU), so their outputs land in that device's compute buffer and the copy
+        //   is issued host-to-device by ggml_cuda_cpy. Expanding them right after the cpy_k/cpy_v set_rows
+        //   nodes keeps them in the same split and node order: same stream, reads after the KV writes.
+        k = ggml_cont(ctx0, k);
+        cb(k, "kv_stream_stage_k", il);
+        ggml_build_forward_expand(gf, k);
+
+        v = ggml_cont(ctx0, v);
+        cb(v, "kv_stream_stage_v", il);
+        ggml_build_forward_expand(gf, v);
+    }
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
