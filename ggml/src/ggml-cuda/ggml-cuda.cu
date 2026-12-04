@@ -1835,6 +1835,228 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 //}
 
+//
+// Dedicated per-device "streamed KV" buffer type (LLAMA_KV_STREAM prototype).
+//
+// The attention KV cache is kept in pinned host memory that the OWNING CUDA device's kernels read and
+// write in place over unified addressing. Each CUDA device gets its own instance whose `device` field is
+// that device, and ggml_backend_cuda_device_supports_buft accepts it only for the owner. That is the key
+// difference from the shared CUDA_Host type: with a single device-agnostic CUDA_Host buffer every unified
+// device accepted it, so the scheduler could run a GPU1 KV write on GPU0 and, because GPU1 also "supported"
+// the buffer, insert no dependency edge -> GPU1 could read before GPU0 finished writing (a real race).
+//
+// is_host is deliberately left NULL (false): the data is host-addressable but the buffer must be owned by
+// its CUDA device so no CPU/GPU backend treats it as a generic host buffer. tensor_get/set route through
+// this buffer's own vtable, which synchronizes the owning device before a host read (see get_tensor).
+//
+
+struct ggml_backend_cuda_kv_stream_buffer_context {
+    int   device;
+    void * ptr;
+
+    ggml_backend_cuda_kv_stream_buffer_context(int device_, void * ptr_) : device(device_), ptr(ptr_) {}
+};
+
+static const char * ggml_backend_cuda_kv_stream_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
+    ggml_backend_cuda_buffer_type_context * ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+
+    return ctx->name.c_str();
+
+    GGML_UNUSED(buft);
+}
+
+static bool ggml_backend_buft_is_cuda_kv_stream(ggml_backend_buffer_type_t buft) {
+    return buft->iface.get_name == ggml_backend_cuda_kv_stream_buffer_type_get_name;
+}
+
+static void ggml_backend_cuda_kv_stream_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = (ggml_backend_cuda_kv_stream_buffer_context *) buffer->context;
+
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaFreeHost(ctx->ptr));
+    delete ctx;
+}
+
+static void * ggml_backend_cuda_kv_stream_buffer_get_base(ggml_backend_buffer_t buffer) {
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = (ggml_backend_cuda_kv_stream_buffer_context *) buffer->context;
+
+    return ctx->ptr;
+}
+
+// drain the owning device so any in-flight kernel that wrote this pinned region is complete before the
+// host memcpy reads it - this is what makes the disk-cache state save (ggml_backend_tensor_get) correct
+static void ggml_backend_cuda_kv_stream_buffer_sync(ggml_backend_cuda_kv_stream_buffer_context * ctx) {
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+static void ggml_backend_cuda_kv_stream_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = (ggml_backend_cuda_kv_stream_buffer_context *) buffer->context;
+
+    ggml_backend_cuda_kv_stream_buffer_sync(ctx);
+    memcpy((char *) tensor->data + offset, data, size);
+}
+
+static void ggml_backend_cuda_kv_stream_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = (ggml_backend_cuda_kv_stream_buffer_context *) buffer->context;
+
+    ggml_backend_cuda_kv_stream_buffer_sync(ctx);
+    memcpy(data, (const char *) tensor->data + offset, size);
+}
+
+static void ggml_backend_cuda_kv_stream_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
+        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = (ggml_backend_cuda_kv_stream_buffer_context *) buffer->context;
+
+    ggml_backend_cuda_kv_stream_buffer_sync(ctx);
+    for (size_t i = 0; i < n_copies; ++i) {
+        memcpy((char *) tensor->data + offset + i*stride_tensor, (const char *) data + i*stride_data, size);
+    }
+}
+
+static void ggml_backend_cuda_kv_stream_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data,
+        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = (ggml_backend_cuda_kv_stream_buffer_context *) buffer->context;
+
+    ggml_backend_cuda_kv_stream_buffer_sync(ctx);
+    for (size_t i = 0; i < n_copies; ++i) {
+        memcpy((char *) data + i*stride_data, (const char *) tensor->data + offset + i*stride_tensor, size);
+    }
+}
+
+static void ggml_backend_cuda_kv_stream_buffer_set_tensor_n(ggml_backend_buffer_t buffer, ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = (ggml_backend_cuda_kv_stream_buffer_context *) buffer->context;
+
+    ggml_backend_cuda_kv_stream_buffer_sync(ctx);
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (sizes[i] != 0) {
+            memcpy((char *) tensors[i]->data + offsets[i], data[i], sizes[i]);
+        }
+    }
+}
+
+static void ggml_backend_cuda_kv_stream_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = (ggml_backend_cuda_kv_stream_buffer_context *) buffer->context;
+
+    ggml_backend_cuda_kv_stream_buffer_sync(ctx);
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (sizes[i] != 0) {
+            memcpy(data[i], (const char *) tensors[i]->data + offsets[i], sizes[i]);
+        }
+    }
+}
+
+static bool ggml_backend_cuda_kv_stream_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = (ggml_backend_cuda_kv_stream_buffer_context *) buffer->context;
+
+    // only same-device streamed -> streamed; everything else falls back to the generic get/set path (which syncs)
+    if (src->buffer == buffer) {
+        ggml_backend_cuda_kv_stream_buffer_sync(ctx);
+        memcpy(dst->data, src->data, ggml_nbytes(src));
+        return true;
+    }
+    return false;
+}
+
+static void ggml_backend_cuda_kv_stream_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = (ggml_backend_cuda_kv_stream_buffer_context *) buffer->context;
+
+    ggml_backend_cuda_kv_stream_buffer_sync(ctx);
+    memset((char *) tensor->data + offset, value, size);
+}
+
+static void ggml_backend_cuda_kv_stream_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = (ggml_backend_cuda_kv_stream_buffer_context *) buffer->context;
+
+    ggml_backend_cuda_kv_stream_buffer_sync(ctx);
+    memset(ctx->ptr, value, buffer->size);
+}
+
+static const ggml_backend_buffer_i ggml_backend_cuda_kv_stream_buffer_interface = {
+    /* .free_buffer   = */ ggml_backend_cuda_kv_stream_buffer_free_buffer,
+    /* .get_base      = */ ggml_backend_cuda_kv_stream_buffer_get_base,
+    /* .init_tensor   = */ NULL,
+    /* .memset_tensor = */ ggml_backend_cuda_kv_stream_buffer_memset_tensor,
+    /* .set_tensor    = */ ggml_backend_cuda_kv_stream_buffer_set_tensor,
+    /* .get_tensor    = */ ggml_backend_cuda_kv_stream_buffer_get_tensor,
+    /* .set_tensor_2d = */ ggml_backend_cuda_kv_stream_buffer_set_tensor_2d,
+    /* .get_tensor_2d = */ ggml_backend_cuda_kv_stream_buffer_get_tensor_2d,
+    /* .cpy_tensor    = */ ggml_backend_cuda_kv_stream_buffer_cpy_tensor,
+    /* .clear         = */ ggml_backend_cuda_kv_stream_buffer_clear,
+    /* .reset         = */ NULL,
+    /* .set_tensor_n  = */ ggml_backend_cuda_kv_stream_buffer_set_tensor_n,
+    /* .get_tensor_n  = */ ggml_backend_cuda_kv_stream_buffer_get_tensor_n,
+    /* .cpy_tensor_n  = */ NULL,
+};
+
+static ggml_backend_buffer_t ggml_backend_cuda_kv_stream_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+
+    ggml_cuda_set_device(buft_ctx->device);
+
+    void * ptr = ggml_cuda_host_malloc(size);
+    if (ptr == nullptr) {
+        // streamed KV must be pinned: a pageable fallback would make the kernels crawl over PCIe and hide a
+        //   real problem (pinning limit / GGML_CUDA_NO_PINNED). Fail loudly instead.
+        GGML_LOG_ERROR("%s: failed to allocate %.2f MiB of pinned host memory for the streamed KV cache on device %d "
+                       "(cudaMallocHost failed, or GGML_CUDA_NO_PINNED is set)\n",
+                       __func__, size / 1024.0 / 1024.0, buft_ctx->device);
+        return nullptr;
+    }
+
+    ggml_backend_cuda_kv_stream_buffer_context * ctx = new ggml_backend_cuda_kv_stream_buffer_context(buft_ctx->device, ptr);
+
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_kv_stream_buffer_interface, ctx, size);
+}
+
+static size_t ggml_backend_cuda_kv_stream_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    // very large pinned allocations can fail (e.g. on Windows); keep it identical to the CUDA_Host type so
+    //   the KV tensors are split across multiple buffers by the buffer allocator's max-size plan
+    return 4ull*1024*1024*1024;
+}
+
+static ggml_backend_buffer_type_i ggml_backend_cuda_kv_stream_buffer_type_interface(void) {
+    return {
+        /* .get_name         = */ ggml_backend_cuda_kv_stream_buffer_type_get_name,
+        /* .alloc_buffer     = */ ggml_backend_cuda_kv_stream_buffer_type_alloc_buffer,
+        /* .alloc_buffer_n   = */ NULL,
+        /* .get_alignment    = */ ggml_backend_cpu_buffer_type()->iface.get_alignment,
+        /* .get_max_size     = */ ggml_backend_cuda_kv_stream_buffer_type_get_max_size,
+        /* .get_alloc_size   = */ ggml_backend_cpu_buffer_type()->iface.get_alloc_size,
+        /* .get_alloc_size_n = */ NULL,
+        /* .is_host          = */ NULL, // host-addressable but device-owned: do not advertise as a host buffer
+    };
+}
+
+// exported (via the CUDA backend registry get_proc_address) so llama.cpp can request the streamed-KV buffer
+//   type for a device without linking ggml-cuda directly
+ggml_backend_buffer_type_t ggml_backend_cuda_kv_stream_buffer_type(int device) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
+        return nullptr;
+    }
+
+    static ggml_backend_buffer_type ggml_backend_cuda_kv_stream_buffer_types[GGML_CUDA_MAX_DEVICES];
+
+    static bool initialized = false;
+    if (!initialized) {
+        const ggml_backend_buffer_type_i iface = ggml_backend_cuda_kv_stream_buffer_type_interface();
+        for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
+            ggml_backend_cuda_kv_stream_buffer_types[i] = {
+                /* .iface   = */ iface,
+                /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+                /* .context = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i) + "_KVStream"},
+            };
+        }
+        initialized = true;
+    }
+
+    return &ggml_backend_cuda_kv_stream_buffer_types[device];
+}
+
 /// kernels
 
 typedef void (*ggml_cuda_op_mul_mat_t)(
@@ -3451,14 +3673,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifndef NDEBUG
                 // On integrated GPUs (APUs, e.g. RDNA3.5) the scheduler may place a
                 // node's output on the host-visible buffer, which the compute path
-                // handles. Allow that here, mirroring the src-tensor check below.
+                // handles. KV streaming (LLAMA_KV_STREAM) also puts the attention KV on a
+                // dedicated host-visible (pinned) buffer that the kernels read in place.
+                // Allow both here, mirroring the src-tensor check and ggml_backend_cuda_device_supports_buft.
                 assert(node->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
-                       (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)));
+                       (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)) ||
+                       ggml_backend_buft_is_cuda_kv_stream(node->buffer->buft));
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
-                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
+                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)) ||
+                               ggml_backend_buft_is_cuda_kv_stream(node->src[j]->buffer->buft));
                     }
                 }
 #else
@@ -4693,6 +4919,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
+    // Dedicated streamed-KV buffers (LLAMA_KV_STREAM) are per-device pinned host memory. Only the owning
+    //   device accepts them, so unlike the shared CUDA_Host type the scheduler can never run a KV write for
+    //   one GPU on another GPU (which would race on the shared buffer with no dependency edge between them).
+    if (ggml_backend_buft_is_cuda_kv_stream(buft)) {
+        return buft->device == dev;
+    }
     return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
 }
 
@@ -4872,6 +5104,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #endif // GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;
+    }
+    if (strcmp(name, "ggml_backend_cuda_kv_stream_buffer_type") == 0) {
+        return (void *)ggml_backend_cuda_kv_stream_buffer_type;
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;

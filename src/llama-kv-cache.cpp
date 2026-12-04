@@ -18,6 +18,29 @@ static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
 
+// KV streaming (LLAMA_KV_STREAM): obtain the device's dedicated streamed-KV buffer type via the backend
+//   registry, so llama.cpp does not link the CUDA backend directly. Returns nullptr for non-CUDA devices
+//   or when the backend does not provide it (behaviour is then unchanged - the KV stays on the device buffer).
+static ggml_backend_buffer_type_t llama_kv_stream_buffer_type(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg == nullptr) {
+        return nullptr;
+    }
+
+    auto * fn = (ggml_backend_buffer_type_t (*)(int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_kv_stream_buffer_type");
+    if (fn == nullptr) {
+        return nullptr;
+    }
+
+    for (size_t i = 0; i < ggml_backend_reg_dev_count(reg); ++i) {
+        if (ggml_backend_reg_dev_get(reg, i) == dev) {
+            return fn((int) i);
+        }
+    }
+
+    return nullptr;
+}
+
 // orthonormal Walsh-Hadamard rotation matrix
 // note: res^2 == I
 static void ggml_gen_hadamard(ggml_tensor * tensor) {
@@ -162,6 +185,17 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // [KV streaming prototype] when LLAMA_KV_STREAM is set to a non-zero value, the main model's attention
+    //   K/V (f16, offloaded to a device) are allocated in that device's pinned host buffer instead of VRAM,
+    //   so the CUDA kernels read them over unified addressing. Excluded: the QSA indexer cache ('idx_'),
+    //   the MTP/draft layers (il >= n_layer()), and non-f16 KV. Behaviour is unchanged when the env var is unset.
+    const char * env_kv_stream  = getenv("LLAMA_KV_STREAM");
+    const bool   kv_stream      = env_kv_stream != nullptr && atoi(env_kv_stream) != 0;
+    const bool   kv_stream_attn = kv_stream && !is_indexer && (name_tag == nullptr || name_tag[0] == '\0');
+    int          kv_stream_layers = 0;
+    size_t       kv_stream_bytes  = 0;
+    bool         kv_stream_type_warned = false;
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -213,11 +247,34 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
+        bool streamed_this = false;
+
         if (offload) {
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+
+            // KV streaming: f16 attention K/V of the main model (not the indexer/MTP-draft layers)
+            //   goes into the device's dedicated streamed-KV buffer (pinned host, device-owned) so it does
+            //   not occupy VRAM and the scheduler binds each KV write to the GPU that owns it.
+            if (kv_stream_attn && il < hparams.n_layer()) {
+                const bool type_f16 = type_k == GGML_TYPE_F16 && (is_mla || type_v == GGML_TYPE_F16);
+
+                if (type_f16) {
+                    ggml_backend_buffer_type_t hbuft = llama_kv_stream_buffer_type(dev);
+
+                    if (hbuft != nullptr) {
+                        buft          = hbuft;
+                        streamed_this = true;
+                    }
+                } else if (!kv_stream_type_warned) {
+                    LLAMA_LOG_WARN("%s: LLAMA_KV_STREAM ignored for the attention cache: K/V type is %s/%s (not f16) - "
+                            "quantized KV is read in full per token, so streaming would not help\n",
+                            __func__, ggml_type_name(type_k), ggml_type_name(type_v));
+                    kv_stream_type_warned = true;
+                }
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -235,6 +292,11 @@ llama_kv_cache::llama_kv_cache(
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+
+        if (streamed_this) {
+            kv_stream_layers++;
+            kv_stream_bytes += (k ? ggml_nbytes(k) : 0) + (v ? ggml_nbytes(v) : 0);
+        }
 
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
@@ -278,6 +340,13 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (kv_stream_layers > 0) {
+        LLAMA_LOG_INFO("%s: KV streaming (LLAMA_KV_STREAM): %d attention layer(s), %.2f MiB of f16 K/V in the pinned host buffer\n",
+                __func__, kv_stream_layers, (float) kv_stream_bytes / (1024.0f * 1024.0f));
+    } else if (kv_stream) {
+        LLAMA_LOG_INFO("%s: KV streaming (LLAMA_KV_STREAM): no attention K/V streamed (f16 + offload + main-model layers only)\n", __func__);
     }
 
     {
