@@ -3185,6 +3185,9 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // dense self-attention over the cells the QSA mask keeps
+        // with mctx_hyb set (LLAMA_QSA_TILE, compact indexer active, n_tokens >= tile), sel is built per query
+        //   tile inside: one pooled gather and one staged K/V copy per layer, tiles expanded in order, the tile
+        //   outputs concatenated; sel stays null and the other args are ignored on the untiled path
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
@@ -3193,7 +3196,11 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * sel,
                         int64_t   n_sel,
                           float   kq_scale,
-                            int   il);
+                            int   il,
+  const llama_memory_hybrid_idx_context * mctx_hyb = nullptr,
+          llm_graph_input_kpool * inp_kpool = nullptr,
+                    ggml_tensor * x = nullptr,
+                    ggml_tensor * inp_pos = nullptr);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
@@ -3204,6 +3211,26 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
+                            int   il);
+
+        // QSA selection split for tiling: the query-independent head (indexer k, pooling, scatter, pooled
+        //   gather) and the per-window tail (indexer q, scores, top-k, sel chain). ends = arange view for
+        //   the GPU mask, built once per layer when tiling; null builds it inline (identical nodes to today)
+        ggml_tensor * build_qsa_sel_pool(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                            int   il);
+
+        ggml_tensor * build_qsa_sel_win(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * pooled,
+                    ggml_tensor * cur_w,
+                    ggml_tensor * inp_pos_w,
+                    ggml_tensor * ends,
+                        int64_t   t0,
+                        int64_t   n_win,
                             int   il);
 
         ggml_tensor * build_layer_attn_linear(
