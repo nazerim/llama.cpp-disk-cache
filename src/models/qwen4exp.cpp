@@ -1078,10 +1078,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         return res > 0 ? (uint32_t) res : 0u;
     }();
 
-    if (kv_stream_stage && cparams.flash_attn && n_tokens >= 32 && k->ne[3] == 1 &&
+    // the batch-independent part of the staging gate: when it holds, the reserve graph stages each streamed
+    //   layer with two ggml_cont nodes - and the compute-buffer plan is validated per node index, so every
+    //   graph of this layer must carry two nodes at the same positions even when the batch-specific clauses
+    //   below skip staging, else each ubatch flips the node count and reallocates the plan, syncing every
+    //   backend (ggml-alloc.c:1007, ggml-backend.cpp:2109-2140)
+    const bool stage_possible = kv_stream_stage && cparams.flash_attn && k->ne[3] == 1 &&
             k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && v->nb[1] <= v->nb[2] &&
-            (kv_stream_stage_max == 0 || mctx_cur->get_is_full() || (uint32_t) k->ne[2] <= kv_stream_stage_max) &&
-            llama_kv_is_streamed_tensor(k) && llama_kv_is_streamed_tensor(v)) {
+            llama_kv_is_streamed_tensor(k) && llama_kv_is_streamed_tensor(v);
+
+    const bool stage_now = stage_possible && n_tokens >= 32 &&
+            (kv_stream_stage_max == 0 || mctx_cur->get_is_full() || (uint32_t) k->ne[2] <= kv_stream_stage_max);
+
+    if (stage_now) {
         static bool kv_stream_stage_logged = false;
         if (!kv_stream_stage_logged) {
             kv_stream_stage_logged = true;
@@ -1104,6 +1113,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         v = ggml_cont(ctx0, v);
         cb(v, "kv_stream_stage_v", il);
         ggml_build_forward_expand(gf, v);
+    } else if (stage_possible) {
+        // node-count parity with the staged graphs: GGML_OP_VIEW reserves no buffer (plans record it as a
+        //   persistent alias, ggml-alloc.c:858), launches no kernel (ggml-cuda.cu:3037), and the scheduler
+        //   keeps it on the backend of its view_src - the streamed buffer's owning GPU. FA below still
+        //   consumes the untouched host-resident views; nothing else about the graph changes.
+        ggml_build_forward_expand(gf, ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0));
+        ggml_build_forward_expand(gf, ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], 0));
     }
 
     // the selection replaces the kq_mask: split it into the streams of the K view
