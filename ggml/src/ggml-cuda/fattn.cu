@@ -1,5 +1,4 @@
 #include "common.cuh"
-#include "cpy.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
@@ -218,28 +217,10 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
-    // KV streaming: K/V in the pinned host buffer (CUDA_*_KVStream reports is_host = false by design, hence the
-    //   buft predicate; planning-time views may not be bound yet, resolve through view_src) makes the DENSE pass
-    //   stream the whole window over PCIe per tile while the gather reads each query's rows once. Relax only the
-    //   2*n_gather performance term - keep the 4096 floor and every correctness gate - for the 8-query variant
-    //   (ncols2=8) on batches with Q->ne[1] >= 32 (single-token decode never qualifies; batched decode of >= 32
-    //   rows does) and only past the sparsity crossover: 4*n_kv_max <= n_kv bounds one query's <= n_kv_max-row
-    //   gather to a quarter of the window (a tile's <= 8-query union is then at most twice a full-window dense
-    //   read, which it still beats by skipping the dense scan of the masked majority; n_sel = 2051 enables the
-    //   gather from n_kv ~ 8204, while causal-like lists n_kv_max ~ n_kv keep the dense path). Kernel selection
-    //   everywhere else (staged or device-resident K/V, non-streamed, AMD, MUSA, the vec/tile paths) is unchanged.
-    const ggml_backend_buffer_t buf_K = K->view_src ? K->view_src->buffer : K->buffer;
-    const ggml_backend_buffer_t buf_V = V->view_src ? V->view_src->buffer : V->buffer;
-    const bool kv_host_streamed = GGML_CUDA_CC_IS_NVIDIA(cc) && ncols2 == 8 && Q->ne[1] >= 32 &&
-        buf_K != nullptr && buf_V != nullptr &&
-        ggml_backend_buft_is_cuda_kv_stream(ggml_backend_buffer_get_type(buf_K)) &&
-        ggml_backend_buft_is_cuda_kv_stream(ggml_backend_buffer_get_type(buf_V));
-
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
-        K->ne[1] >= (kv_host_streamed && 4*(int64_t) n_kv_max <= K->ne[1] ?
-            (int64_t) 4096 : std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max));
+        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
 #endif // !defined(GGML_USE_MUSA)
 }
 
