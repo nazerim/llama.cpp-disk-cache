@@ -1292,6 +1292,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 pos_w = pos_w == nullptr ? ps : ggml_concat(ctx0, pos_w, ps, 0);
             }
 
+            // expand the position gather first: visited lazily it lands between the indexer q norm and its rope and
+            //   breaks that CUDA fusion, which rounds the query differently and flips near-tied pools
+            ggml_build_forward_expand(gf, pos_w);
+
             ggml_tensor * sel_w = build_qsa_sel_win(mctx_hyb, inp_kpool, pooled, x_w, pos_w, ends, t0, T, il);
 
             if (stage_possible && kv_stream_stage_max != 0) {
