@@ -235,7 +235,7 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep,
+        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask != nullptr ? pool_mask : n_vis, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep,
                 ubatch, nullptr, new_pool_rows);
     }
 
@@ -251,7 +251,7 @@ public:
 
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
-        res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+        res &= (pool_mask != nullptr ? pool_mask : n_vis)->ne[1]  == params.ubatch.n_tokens;
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
         // The scatter mask shape follows n_kv.
         res &= n_kv              == idx->get_n_kv();
@@ -263,7 +263,8 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64     [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32     [n_pool]         cell caching each pool's pooled key (pool ordinal with the VRAM array)
     ggml_tensor * pool_idxs     = nullptr; // I32     [kpool, n_pool]  member cells per pool, n_kv sentinel for the padded pools
-    ggml_tensor * pool_mask     = nullptr; // F32/F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // F32/F16 [n_pool, n_tokens] (null with the compact indexer, see n_vis)
+    ggml_tensor * n_vis         = nullptr; // F32 [1, n_tokens] visible pool count per token (LLAMA_KV_STREAM_INDEXER); the mask is built per layer on the GPU
     ggml_tensor * tail_idxs     = nullptr; // I32     [kpool - 1, n_tokens]
     ggml_tensor * sel_mask      = nullptr; // F32     [n_sel, 1, 1, n_tokens] 0 for live selection slots, -inf for dead ones
     // n_new is never below 1, see build_inp_kpool
@@ -294,16 +295,23 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    // with the compact indexer the host sends only the f32 n_vis [1, U] counts and every layer rebuilds its
+    //   own [n_pool, U] visibility mask on the GPU (the host mask would be copied GGML_SCHED_MAX_COPIES times
+    //   per device and held allocated, ~2 B per pool-cell x token of compute VRAM)
+    if (mctx_hyb->has_kpool_array()) {
+        inp->n_vis = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
+    } else {
+        inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    }
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
-    ggml_set_input(inp->pool_mask);
+    ggml_set_input(inp->pool_mask != nullptr ? inp->pool_mask : inp->n_vis);
     ggml_set_input(inp->tail_idxs);
 
     ggml_build_forward_expand(gf, inp->pool_cells);
     ggml_build_forward_expand(gf, inp->pool_idxs);
-    ggml_build_forward_expand(gf, inp->pool_mask);
+    ggml_build_forward_expand(gf, inp->pool_mask != nullptr ? inp->pool_mask : inp->n_vis);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
     inp->n_kv = n_kv;
@@ -946,7 +954,17 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         weights = ggml_scale(ctx0, weights, 1.0f / sqrtf(float(n_embd_indexer * n_indexer_head)));
         cb(weights, "indexer_weights", il);
 
-        ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
+        // the compact indexer feeds n_vis [1, U] instead of a host mask: rebuild the exact 0 / -inf visibility
+        //   rows on this layer's GPU (clamp of the integer difference is a step, CUDA has none; log maps
+        //   1 -> 0 and 0 -> -inf exactly, preserved by the f16 cast)
+        ggml_tensor * pool_mask = inp_kpool->pool_mask;
+        if (pool_mask == nullptr) {
+            ggml_tensor * ends = ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) n_pool, 1.0f), n_pool, 1);
+            ggml_tensor * nv   = ggml_repeat_4d(ctx0, inp_kpool->n_vis, n_pool, n_tokens, 1, 1); // stride-0 broadcast view
+            pool_mask = ggml_cast(ctx0, ggml_log(ctx0, ggml_clamp(ctx0, ggml_sub(ctx0, nv, ends), 0.0f, 1.0f)), GGML_TYPE_F16);
+        }
+
+        ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, weights, pool_mask);
         cb(score, "indexer_score", il);
 
         const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);

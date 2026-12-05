@@ -203,6 +203,8 @@ public:
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     // new_pool_rows (I32 [n_new]): pool rows of the VRAM pool array (see has_kpool_array), null without it
+    // pool_mask: F16/F32 [n_pool, n_tokens]; with the compact indexer active it is instead the F32 [1, n_tokens]
+    //   n_vis input (visible pool count per token) and the model rebuilds the mask per layer on the GPU
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,

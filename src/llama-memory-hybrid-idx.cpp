@@ -822,7 +822,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT(pool_mask->ne[0] == (int64_t) (k_pool ? 1u : n_pool) && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
@@ -1040,7 +1040,34 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
         }
     };
-    if (pool_mask->type == GGML_TYPE_F16) {
+    if (k_pool) {
+        // compact indexer (single sequence by construction): the pool_mask input is an f32 n_vis [1, U] of
+        //   the visible pool count per token - the same upper bound on pool ends as the row fill below,
+        //   so the model rebuilds the identical 0/-inf mask on each layer's GPU instead of shipping a
+        //   [n_pool, U] host input (copied GGML_SCHED_MAX_COPIES times per device and kept allocated).
+        //   Pool j is visible to token i iff j < n_vis[i]: seq_pool_start[s] == 0 for every s, since only
+        //   one sequence can hold cells under the indexer-stream gate
+        GGML_ASSERT(pool_mask->type == GGML_TYPE_F32);
+        float * nvis = (float *) pool_mask->data;
+
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id s = ubatch->seq_id[i][0];
+            const llama_pos    p = ubatch->pos[i];
+            GGML_ASSERT(seq_pool_start[s] == 0);
+
+            const uint32_t p1 = (uint32_t) lay.seqs[s].pools.size();
+            const uint32_t nv = by_order ? std::min(p1, (uint32_t) ((rank[i] + 1)/kpool)) :
+                (uint32_t) (std::upper_bound(pool_end.begin(), pool_end.begin() + p1, p) - pool_end.begin());
+            nvis[i] = (float) nv;
+
+            if (gm != nullptr) {
+                const uint32_t nvc = std::min(nv, n_top);
+                float * grow = gm + (size_t) i*n_sel;
+                std::fill(grow,                      grow + (size_t) nvc*kpool,  0.0f);
+                std::fill(grow + (size_t) nvc*kpool, grow + (size_t) n_top*kpool, -INFINITY);
+            }
+        }
+    } else if (pool_mask->type == GGML_TYPE_F16) {
         fill_mask((ggml_fp16_t *) pool_mask->data);
     } else {
         fill_mask((float *) pool_mask->data);

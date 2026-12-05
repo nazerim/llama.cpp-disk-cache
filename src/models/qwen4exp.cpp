@@ -771,7 +771,7 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
+        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask != nullptr ? pool_mask : n_vis, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos, new_pool_rows);
     }
 
@@ -787,7 +787,7 @@ public:
 
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
-        res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+        res &= (pool_mask != nullptr ? pool_mask : n_vis)->ne[1] == params.ubatch.n_tokens;
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
@@ -799,7 +799,8 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key (pool ordinal with the VRAM array)
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens] (null with the compact indexer, see n_vis)
+    ggml_tensor * n_vis         = nullptr; // F32 [1, n_tokens] visible pool count per token (LLAMA_KV_STREAM_INDEXER); the mask is built per layer on the GPU
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
@@ -826,17 +827,24 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    // with the compact indexer the host sends only the f32 n_vis [1, U] counts and every layer rebuilds its
+    //   own [n_pool, U] visibility mask on the GPU: the host mask input would be copied GGML_SCHED_MAX_COPIES
+    //   times per device and held allocated for the whole graph, ~2 B per (pool cell x token) of compute VRAM
+    if (mctx_hyb->has_kpool_array()) {
+        inp->n_vis = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
+    } else {
+        inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    }
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
-    ggml_set_input(inp->pool_mask);
+    ggml_set_input(inp->pool_mask != nullptr ? inp->pool_mask : inp->n_vis);
     ggml_set_input(inp->tail_idxs);
 
     // set_input fills them all, so keep them allocated even when no op reads them
     ggml_build_forward_expand(gf, inp->pool_cells);
     ggml_build_forward_expand(gf, inp->pool_idxs);
-    ggml_build_forward_expand(gf, inp->pool_mask);
+    ggml_build_forward_expand(gf, inp->pool_mask != nullptr ? inp->pool_mask : inp->n_vis);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
     inp->n_kv  = mctx_idx->get_n_kv();
@@ -927,7 +935,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    // the compact indexer feeds n_vis [1, U] instead of a host mask: rebuild the exact 0 / -inf visibility
+    //   rows here, on this layer's GPU. Pool j is visible to a token iff j < n_vis[token] (n_vis counts the
+    //   complete pools ending at or before its position, the same upper bound the host fill used), so
+    //   clamping the integer difference to [0, 1] is a step (CUDA has no STEP kernel) and log maps
+    //   1 -> 0 and 0 -> -inf exactly, which the f16 cast preserves
+    ggml_tensor * pool_mask = inp_kpool->pool_mask;
+    if (pool_mask == nullptr) {
+        ggml_tensor * ends = ggml_reshape_2d(ctx0, ggml_arange(ctx0, 0.0f, (float) n_pool, 1.0f), n_pool, 1);
+        ggml_tensor * nv   = ggml_repeat_4d(ctx0, inp_kpool->n_vis, n_pool, n_tokens, 1, 1); // stride-0 broadcast view
+        pool_mask = ggml_cast(ctx0, ggml_log(ctx0, ggml_clamp(ctx0, ggml_sub(ctx0, nv, ends), 0.0f, 1.0f)), GGML_TYPE_F16);
+    }
+
+    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
