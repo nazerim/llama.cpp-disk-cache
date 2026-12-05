@@ -187,8 +187,9 @@ llama_kv_cache::llama_kv_cache(
 
     // [KV streaming prototype] when LLAMA_KV_STREAM is set to a non-zero value, the main model's attention
     //   K/V (f16, offloaded to a device) are allocated in that device's pinned host buffer instead of VRAM,
-    //   so the CUDA kernels read them over unified addressing. Excluded: the MTP/draft layers (il >=
-    //   n_layer()) and non-f16 KV. Behaviour is unchanged when the env var is unset.
+    //   so the CUDA kernels read them over unified addressing. Excluded: non-f16 KV and - except for
+    //   Qwen4exp, see kv_stream_layer_ok - the MTP/draft layers (il >= n_layer()). Behaviour is unchanged
+    //   when the env var is unset.
     // [KV indexer streaming] LLAMA_KV_STREAM_INDEXER=1 (requires LLAMA_KV_STREAM=1) extends this to the
     //   QSA indexer cache (the k-pool 'idx_' cache): its raw+pooled master rows move to the same pinned
     //   host buffer, and each layer gains a compact VRAM array of the pooled keys - one row per pool
@@ -201,6 +202,19 @@ llama_kv_cache::llama_kv_cache(
     const char * env_kv_stream  = getenv("LLAMA_KV_STREAM");
     const bool   kv_stream      = env_kv_stream != nullptr && atoi(env_kv_stream) != 0;
     const bool   kv_stream_attn = kv_stream && !is_indexer && (name_tag == nullptr || name_tag[0] == '\0');
+
+    // [design B] one explicit Qwen4-draft eligibility for the three trunk-only 'il < n_layer()' checks
+    //   below (indexer preflight, attention stream allocation, pooled-index allocation): the draft
+    //   context's filtered cache holds the NextN block alone - attention and indexer at il >= n_layer(),
+    //   no recurrent layer (see llama-model) - and the trunk-only bound silently excluded it from
+    //   streaming, so the draft kept a full second KV cache in VRAM. the layer filter never mixes trunk
+    //   and draft layers in one cache, so admitting filtered draft layers is safe; every layout guard
+    //   (offload, f16, k-pool, n_stream==n_seq_max==1, per-device stream buffer) still applies at each
+    //   check, and the draft graphs only stage when LLAMA_KV_STREAM_DRAFT_STAGE opts them in. unchanged
+    //   for other archs, for the main context, and when the env vars are unset
+    auto kv_stream_layer_ok = [&](uint32_t il) {
+        return il < hparams.n_layer() || (model.arch == LLM_ARCH_QWEN4EXP && il >= hparams.n_layer());
+    };
     int          kv_stream_layers = 0;
     size_t       kv_stream_bytes  = 0;
     bool         kv_stream_type_warned = false;
@@ -228,10 +242,11 @@ llama_kv_cache::llama_kv_cache(
         }
 
         // the host inputs are filled once per ubatch, so the cache may not mix streamed and VRAM layers:
-        //   check every (non-draft) layer the loop will include has the device's stream buffer, or fall back
+        //   check every layer the loop will include (trunk, plus the Qwen4exp draft - see the predicate)
+        //   has the device's stream buffer, or fall back
         if (idx_stream) {
             for (uint32_t il = 0; idx_stream && il < n_layer; il++) {
-                if (!hparams.has_kv(il) || (filter && !filter(il)) || il >= hparams.n_layer()) {
+                if (!hparams.has_kv(il) || (filter && !filter(il)) || !kv_stream_layer_ok(il)) {
                     continue;
                 }
 
@@ -317,10 +332,11 @@ llama_kv_cache::llama_kv_cache(
 
             dev_name = ggml_backend_dev_name(dev);
 
-            // KV streaming: f16 attention K/V of the main model (not the indexer/MTP-draft layers)
-            //   goes into the device's dedicated streamed-KV buffer (pinned host, device-owned) so it does
-            //   not occupy VRAM and the scheduler binds each KV write to the GPU that owns it.
-            if (kv_stream_attn && il < hparams.n_layer()) {
+            // KV streaming: f16 attention K/V of the main model (and of the Qwen4exp draft, design B;
+            //   not the indexer layers) goes into the device's dedicated streamed-KV buffer (pinned host,
+            //   device-owned) so it does not occupy VRAM and the scheduler binds each KV write to the GPU
+            //   that owns it.
+            if (kv_stream_attn && kv_stream_layer_ok(il)) {
                 const bool type_f16 = type_k == GGML_TYPE_F16 && (is_mla || type_v == GGML_TYPE_F16);
 
                 if (type_f16) {
@@ -340,7 +356,7 @@ llama_kv_cache::llama_kv_cache(
 
             // KV indexer streaming: the rows go to the same pinned host buffer and the pooled keys into
             //   a VRAM array the graph reads (see kpool_access); the pre-check above guarantees the buffer
-            if (idx_stream && il < hparams.n_layer()) {
+            if (idx_stream && kv_stream_layer_ok(il)) {
                 buft            = llama_kv_stream_buffer_type(dev);
                 streamed_this   = true;
                 idx_pool_stream = true;

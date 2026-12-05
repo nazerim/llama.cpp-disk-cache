@@ -1139,10 +1139,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     //   v->nb[1] <= v->nb[2] check guards it anyway), f16 K/V (the only types stage A streams), single
     //   stream, n_tokens >= 32 (decode unchanged), and the buffer actually being streamed. Either env var
     //   unset => behaviour identical to before.
-    static const bool kv_stream_stage = []() {
+    static const bool kv_stream_stage_main = []() {
         const char * env_stream = getenv("LLAMA_KV_STREAM");
         const char * env_stage  = getenv("LLAMA_KV_STREAM_STAGE");
         return env_stream != nullptr && atoi(env_stream) != 0 && env_stage != nullptr && atoi(env_stage) != 0;
+    }();
+
+    // env: LLAMA_KV_STREAM_DRAFT_STAGE=<0|1> (default 0) - the draft (MTP) graphs stay unstaged: their
+    //   stage buffer would reserve another layer of K/V on the draft GPU, which is the tight one (design
+    //   B). 1 opts them in under the same LLAMA_KV_STREAM_STAGE_MAX cutoff - with either setting the
+    //   draft graph kinds keep the identical per-slot node pattern below, so their scheduler plans stay
+    //   valid across prefill, verify and decode (the parity rule from the staging fix)
+    static const bool kv_stream_stage_draft = []() {
+        const char * env_stream = getenv("LLAMA_KV_STREAM");
+        const char * env_draft  = getenv("LLAMA_KV_STREAM_DRAFT_STAGE");
+        return env_stream != nullptr && atoi(env_stream) != 0 && env_draft != nullptr && atoi(env_draft) != 0;
     }();
 
     // env: LLAMA_KV_STREAM_STAGE_MAX=<cells> - with staging on, materialize K/V into VRAM only while the
@@ -1155,13 +1166,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const char * env_stage_max = getenv("LLAMA_KV_STREAM_STAGE_MAX");
         const int res = env_stage_max != nullptr ? atoi(env_stage_max) : 0;
 
-        if (kv_stream_stage) {
+        if (kv_stream_stage_main || kv_stream_stage_draft) {
             LLAMA_LOG_INFO("%s: KV streaming stage cutoff (LLAMA_KV_STREAM_STAGE_MAX): %d cells (0 = no cutoff)\n",
                     __func__, res);
         }
 
         return res > 0 ? (uint32_t) res : 0u;
     }();
+
+    const bool kv_stream_stage = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? kv_stream_stage_draft : kv_stream_stage_main;
 
     // the batch-independent part of the staging gate: when it holds, the reserve graph stages each streamed
     //   layer with two ggml_cont nodes - and the compute-buffer plan is validated per node index, so every
@@ -1176,11 +1189,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             (kv_stream_stage_max == 0 || mctx_cur->get_is_full() || (uint32_t) k->ne[2] <= kv_stream_stage_max);
 
     if (stage_now) {
-        static bool kv_stream_stage_logged = false;
-        if (!kv_stream_stage_logged) {
-            kv_stream_stage_logged = true;
-            LLAMA_LOG_INFO("%s: KV streaming stage B: staging streamed K/V into the owning GPU's compute buffer (n_tokens = %d)\n",
-                    __func__, (int) n_tokens);
+        static bool kv_stream_stage_logged[2] = {};
+        const bool is_draft_ctx = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+        if (!kv_stream_stage_logged[is_draft_ctx]) {
+            kv_stream_stage_logged[is_draft_ctx] = true;
+            LLAMA_LOG_INFO("%s: KV streaming stage B: staging streamed K/V into the owning GPU's compute buffer (n_tokens = %d, %s context)\n",
+                    __func__, (int) n_tokens, is_draft_ctx ? "draft" : "main");
         }
 
         // ggml_cont keeps ne and returns dense nb, so build_attn_mha sees the same logical tensors: its
@@ -1369,7 +1383,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     if (qsa_tiled) {
         if (!mctx_hyb->has_kpool_array()) {
             static bool qsa_tile_warned = false;
-            if (!qsa_tile_warned && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) { // draft graphs never stream the indexer
+            if (!qsa_tile_warned && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) { // warn once from the main graphs; with design B drafts get the array only when the compact env is on
                 qsa_tile_warned = true;
                 LLAMA_LOG_WARN("%s: LLAMA_QSA_TILE ignored: needs the compact indexer (LLAMA_KV_STREAM and "
                         "LLAMA_KV_STREAM_INDEXER)\n", __func__);
