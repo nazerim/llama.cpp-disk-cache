@@ -3200,18 +3200,23 @@ struct llama_model_qwen4exp : public llama_model_base {
   const llama_memory_hybrid_idx_context * mctx_hyb = nullptr,
           llm_graph_input_kpool * inp_kpool = nullptr,
                     ggml_tensor * x = nullptr,
-                    ggml_tensor * inp_pos = nullptr);
+                    ggml_tensor * inp_pos = nullptr,
+                    ggml_tensor * sel_rows = nullptr,
+                    ggml_tensor * sel_mask = nullptr);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
-        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
+        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail; on request also the
+        //   A1 kv_rows list and compact mask (env LLAMA_QSA_KV_ROWS, see build_qsa_sel_win)
         ggml_tensor * build_qsa_sel(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                    ggml_tensor ** out_rows = nullptr,
+                    ggml_tensor ** out_mask = nullptr);
 
         // QSA selection split for tiling: the query-independent head (indexer k, pooling, scatter, pooled
         //   gather) and the per-window tail (indexer q, scores, top-k, sel chain). ends = arange view for
@@ -3231,7 +3236,9 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * ends,
                         int64_t   t0,
                         int64_t   n_win,
-                            int   il);
+                            int   il,
+                    ggml_tensor ** out_rows = nullptr,
+                    ggml_tensor ** out_mask = nullptr);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,

@@ -65,8 +65,16 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
+        // env: LLAMA_QSA_INDEXER_F16=1 (A1) - keep the indexer cache f16 when the attention K/V are quantized:
+        //   pool selection stays on the reference f16 keys and LLAMA_KV_STREAM_INDEXER (which requires f16)
+        //   remains available. unset = the indexer follows the attention types as before
+        static const bool idx_f16 = []() {
+            const char * env = getenv("LLAMA_QSA_INDEXER_F16");
+            return env != nullptr && atoi(env) != 0;
+        }();
+
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, idx_f16 ? GGML_TYPE_F16 : type_k, idx_f16 ? GGML_TYPE_F16 : type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_", true);
     }()) {}
