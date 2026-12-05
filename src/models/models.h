@@ -3224,6 +3224,13 @@ struct llama_model_qwen4exp : public llama_model_base {
         // build_rs writes the state tensor in place, so one gather per cache tensor is reused
         std::map<ggml_tensor *, ggml_tensor *> rs_rows;
 
+        // reserve graph (LLAMA_KV_STREAM_STAGE_MAX): same-slot sizing chain per owning buffer type, so the
+        //   staged-copy nodes' plan lifetimes cover the real graphs' FA use and stay on the right device
+        ggml_tensor * kv_stage_chain_k = nullptr;
+        ggml_tensor * kv_stage_chain_v = nullptr;
+        ggml_backend_buffer_type_t kv_stage_chain_k_buft = nullptr;
+        ggml_backend_buffer_type_t kv_stage_chain_v_buft = nullptr;
+
         // one conv history per cache tensor: delta-net and PLE each have their own
         ggml_tensor * build_conv_state_at(
              llm_graph_input_rs * inp,

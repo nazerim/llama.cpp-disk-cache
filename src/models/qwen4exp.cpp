@@ -1100,26 +1100,82 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
         // ggml_cont keeps ne and returns dense nb, so build_attn_mha sees the same logical tensors: its
         //   v->nb[1] > v->nb[2] check stays false, the permute(0, 2, 1, 3) and the n_stream/kv-window views
-        //   derived below are unchanged, and the kq_mask over k->ne[3] == 1 keeps its shape. The DUP nodes
+        //   derived below are unchanged, and the kq_mask over k->ne[3] == 1 keeps its shape. The copy nodes
         //   are scheduled on the streamed buffer's owning CUDA device only (stage A's supports_buft binds
         //   that buffer type to its owner and the sched never places a node whose src buffer it rejects on
         //   another backend nor on CPU), so their outputs land in that device's compute buffer and the copy
         //   is issued host-to-device by ggml_cuda_cpy. Expanding them right after the cpy_k/cpy_v set_rows
         //   nodes keeps them in the same split and node order: same stream, reads after the KV writes.
-        k = ggml_cont(ctx0, k);
-        cb(k, "kv_stream_stage_k", il);
-        ggml_build_forward_expand(gf, k);
+        //
+        // With a cutoff set, every graph kind carries exactly three nodes per streamed K/V slot in the same
+        //   order: [cache view, view, copy node]. visit_parents adds every op != NONE tensor as a node
+        //   (ggml.c:7552), so cont(view(x)) contributes two - all three kinds must, or node counts and the
+        //   per-index plan comparison (ggml-alloc.c:1007-1050) diverge and every ubatch reallocates:
+        //   - reserve (full-cache ctx): truncated view + cont (chain start, and at every device switch) / dup of
+        //     the previous same-device layer's same-slot copy, sized min(N, kv): the dup consumes the previous
+        //     copy where it frees it - one node index after FA_L's position - so the plan lifetime covers the
+        //     real graphs' FA use (frees only happen via the parent-decrement, ggml-alloc.c:795-815) and at most
+        //     two pairs stay live per device
+        //   - real staged: identity view + cont (bit-identical data path to the plain cont)
+        //   - real unstaged: two nested identity views (aliases allocate nothing, ggml-alloc.c:858)
+        // Without a cutoff the graphs stay exactly as committed: [cache view, cont] staged/reserve,
+        //   [cache view, identity view] unstaged - already index-aligned with each other.
+        if (kv_stream_stage_max == 0) {
+            k = ggml_cont(ctx0, k);
+            cb(k, "kv_stream_stage_k", il);
+            ggml_build_forward_expand(gf, k);
 
-        v = ggml_cont(ctx0, v);
-        cb(v, "kv_stream_stage_v", il);
-        ggml_build_forward_expand(gf, v);
+            v = ggml_cont(ctx0, v);
+            cb(v, "kv_stream_stage_v", il);
+            ggml_build_forward_expand(gf, v);
+        } else if (mctx_cur->get_is_full()) {
+            const int64_t n_stage = std::min<int64_t>((int64_t) kv_stream_stage_max, k->ne[2]);
+
+            for (int i = 0; i < 2; ++i) {
+                ggml_tensor * t = (i == 0) ? k : v;
+                ggml_tensor ** chain = (i == 0) ? &kv_stage_chain_k : &kv_stage_chain_v;
+                ggml_backend_buffer_type_t * chain_buft = (i == 0) ? &kv_stage_chain_k_buft : &kv_stage_chain_v_buft;
+
+                ggml_tensor * tv = ggml_view_4d(ctx0, t, t->ne[0], t->ne[1], n_stage, t->ne[3], t->nb[1], t->nb[2], t->nb[3], 0);
+                ggml_build_forward_expand(gf, tv);
+
+                // the sched places a node on the backend of its inputs' buffer (ggml-backend.cpp:1319-1328), so the
+                //   chain may only link layers on the same device: a dup of a foreign device's copy would be
+                //   assigned there and differ from the real graph's cont (placed on this layer's device) in
+                //   node_backend_ids -> realloc via backend_ids_changed. The per-device KVStream bufts are the
+                //   key; on a device switch (or an unresolvable buffer) a fresh cont starts the chain instead,
+                //   which keeps the [view, view, copy] node pattern identical
+                const ggml_tensor * root = t->view_src ? t->view_src : t;
+                const ggml_backend_buffer_type_t tb = root->buffer ? ggml_backend_buffer_get_type(root->buffer) : nullptr;
+
+                *chain = (*chain && tb != nullptr && tb == *chain_buft) ? ggml_dup(ctx0, *chain) : ggml_cont(ctx0, tv);
+                *chain_buft = tb;
+
+                ggml_build_forward_expand(gf, *chain);
+            }
+        } else {
+            k = ggml_cont(ctx0, ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0));
+            cb(k, "kv_stream_stage_k", il);
+            ggml_build_forward_expand(gf, k);
+
+            v = ggml_cont(ctx0, ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], 0));
+            cb(v, "kv_stream_stage_v", il);
+            ggml_build_forward_expand(gf, v);
+        }
     } else if (stage_possible) {
         // node-count parity with the staged graphs: GGML_OP_VIEW reserves no buffer (plans record it as a
         //   persistent alias, ggml-alloc.c:858), launches no kernel (ggml-cuda.cu:3037), and the scheduler
         //   keeps it on the backend of its view_src - the streamed buffer's owning GPU. FA below still
         //   consumes the untouched host-resident views; nothing else about the graph changes.
-        ggml_build_forward_expand(gf, ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0));
-        ggml_build_forward_expand(gf, ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], 0));
+        if (kv_stream_stage_max == 0) {
+            ggml_build_forward_expand(gf, ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0));
+            ggml_build_forward_expand(gf, ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], 0));
+        } else {
+            // two nested identity views per slot -> the [cache view, view, view] pattern of three, as in the
+            //   other graph kinds; the last one lands where staged graphs allocate their cont
+            ggml_build_forward_expand(gf, ggml_view_4d(ctx0, ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0), k->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0));
+            ggml_build_forward_expand(gf, ggml_view_4d(ctx0, ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], 0), v->ne[0], v->ne[1], v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], 0));
+        }
     }
 
     // the selection replaces the kq_mask: split it into the streams of the K view
