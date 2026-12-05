@@ -169,6 +169,14 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
+    // LLAMA_KV_STREAM_INDEXER: the VRAM array of pooled indexer keys, one row per pool in pool order, the
+    //   pool's entry in the layout the host inputs carry (see llama_memory_hybrid_idx). Null when off.
+    ggml_tensor * get_k_pool(int32_t il) const;
+    bool          has_k_pool() const { return idx_pool_stream; }
+    // first reserved dummy row: rows below it are pool ordinals, rows from it are the padded slots
+    uint32_t      get_k_pool_base() const { return idx_pool_base; }
+    uint32_t      get_k_pool_rows() const { return idx_pool_rows_; }
+
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.
@@ -289,6 +297,9 @@ private:
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
 
+        // LLAMA_KV_STREAM_INDEXER: the VRAM pooled-key array of an indexer cache (null otherwise)
+        ggml_tensor * k_pool = nullptr;
+
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
     };
@@ -302,6 +313,13 @@ private:
     const uint32_t n_swa = 0;
 
     const bool is_indexer = false;
+
+    // LLAMA_KV_STREAM_INDEXER: the idx cache rows live in the streamed host buffer and the pooled keys
+    //   are stored in a per-layer VRAM array of idx_pool_rows rows (one per pool + dummy band);
+    //   idx_pool_base = the ordinal one past the last pool = first reserved dummy row
+    bool idx_pool_stream = false;
+    uint32_t idx_pool_base = 0;
+    uint32_t idx_pool_rows_ = 0;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
@@ -429,6 +447,9 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    // true for the full-cache context created by init_full() (graph reserve / sizing only)
+    bool get_is_full() const { return is_full; }
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -475,6 +496,9 @@ private:
 
     llama_kv_cache * kv;
     llama_context * lctx;
+
+    // set by the full-cache constructor (graph reserve), see get_is_full()
+    const bool is_full = false;
 
     //
     // update context

@@ -235,7 +235,8 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep, ubatch);
+        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask, new_pool_idxs, new_pool_rep,
+                ubatch, nullptr, new_pool_rows);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -260,14 +261,15 @@ public:
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64     [n_tokens]
-    ggml_tensor * pool_cells    = nullptr; // I32     [n_pool]         cell caching each pool's pooled key
+    ggml_tensor * pool_cells    = nullptr; // I32     [n_pool]         cell caching each pool's pooled key (pool ordinal with the VRAM array)
     ggml_tensor * pool_idxs     = nullptr; // I32     [kpool, n_pool]  member cells per pool, n_kv sentinel for the padded pools
     ggml_tensor * pool_mask     = nullptr; // F32/F16 [n_pool, n_tokens]
     ggml_tensor * tail_idxs     = nullptr; // I32     [kpool - 1, n_tokens]
     ggml_tensor * sel_mask      = nullptr; // F32     [n_sel, 1, 1, n_tokens] 0 for live selection slots, -inf for dead ones
     // n_new is never below 1, see build_inp_kpool
     ggml_tensor * new_pool_idxs = nullptr; // I32     [kpool*n_new]    members of the pools completed this ubatch
-    ggml_tensor * new_pool_rep  = nullptr; // I64     [n_new]          cell to write each new pooled key into
+    ggml_tensor * new_pool_rep  = nullptr; // I64     [n_new]          cell to write each new pooled key into (null with the VRAM array)
+    ggml_tensor * new_pool_rows = nullptr; // I32     [n_new]          rows of the VRAM pool array (LLAMA_KV_STREAM_INDEXER)
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -325,9 +327,16 @@ llama_model_glm5_next::llm_graph_input_kpool * llama_model_glm5_next::graph::bui
 
     inp->new_pool_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, kpool*n_new);
     ggml_set_input(inp->new_pool_idxs);
-    // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
-    inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);
-    ggml_set_input(inp->new_pool_rep);
+    // without the array one scatter row per new pool, each a distinct rep row (see kpool_build_state);
+    // with the VRAM pool array the master is never scattered, so the rep input is skipped (an input no
+    // op reads gets no buffer) and new_pool_rows carries the pool rows instead
+    if (mctx_hyb->has_kpool_array()) {
+        inp->new_pool_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_new);
+        ggml_set_input(inp->new_pool_rows);
+    } else {
+        inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);
+        ggml_set_input(inp->new_pool_rep);
+    }
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
@@ -924,9 +933,9 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, n_embd_indexer, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
 
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    // the fresh pooled keys scatter into the VRAM array by pool ordinal, or into the master's rep rows,
+    // then all n_pool are gathered: older pools come from the rows earlier ubatches wrote
+    kpool_cache.scatter_pooled(gf, pooled_new, inp_kpool->new_pool_rep, inp_kpool->new_pool_rows);
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, n_embd_indexer, 1, n_pool);
     cb(pooled, "indexer_pool_k", il);

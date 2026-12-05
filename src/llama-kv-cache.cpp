@@ -187,14 +187,75 @@ llama_kv_cache::llama_kv_cache(
 
     // [KV streaming prototype] when LLAMA_KV_STREAM is set to a non-zero value, the main model's attention
     //   K/V (f16, offloaded to a device) are allocated in that device's pinned host buffer instead of VRAM,
-    //   so the CUDA kernels read them over unified addressing. Excluded: the QSA indexer cache ('idx_'),
-    //   the MTP/draft layers (il >= n_layer()), and non-f16 KV. Behaviour is unchanged when the env var is unset.
+    //   so the CUDA kernels read them over unified addressing. Excluded: the MTP/draft layers (il >=
+    //   n_layer()) and non-f16 KV. Behaviour is unchanged when the env var is unset.
+    // [KV indexer streaming] LLAMA_KV_STREAM_INDEXER=1 (requires LLAMA_KV_STREAM=1) extends this to the
+    //   QSA indexer cache (the k-pool 'idx_' cache): its raw+pooled master rows move to the same pinned
+    //   host buffer, and each layer gains a compact VRAM array of the pooled keys - one row per pool
+    //   (kpool cells) in pool order, in the cache's own f16 type so pool selection stays bit-identical.
+    //   gather_pooled reads the array (by pool ordinal) and scatter_pooled writes it (the master's pooled
+    //   column goes unused, padded pools take reserved dummy slots instead of a live-rep scan), while
+    //   regrouping reads the raw rows from the host master. Needs the single-sequence unified layout (n_stream==1, n_seq_max==1), the only layout in
+    //   which a pool's global ordinal is a stable per-pool row; any other layout falls back to today's
+    //   VRAM allocation. Unset = behaviour and allocations exactly as before.
     const char * env_kv_stream  = getenv("LLAMA_KV_STREAM");
     const bool   kv_stream      = env_kv_stream != nullptr && atoi(env_kv_stream) != 0;
     const bool   kv_stream_attn = kv_stream && !is_indexer && (name_tag == nullptr || name_tag[0] == '\0');
     int          kv_stream_layers = 0;
     size_t       kv_stream_bytes  = 0;
     bool         kv_stream_type_warned = false;
+
+    const char * env_kv_stream_idx  = getenv("LLAMA_KV_STREAM_INDEXER");
+    bool         idx_stream         = is_indexer && env_kv_stream_idx != nullptr && atoi(env_kv_stream_idx) != 0;
+    int          idx_stream_layers  = 0;
+    size_t       idx_stream_bytes   = 0;
+    size_t       idx_stream_vram_bytes = 0;
+
+    if (idx_stream && !kv_stream) {
+        LLAMA_LOG_WARN("%s: LLAMA_KV_STREAM_INDEXER ignored: LLAMA_KV_STREAM is not set\n", __func__);
+        idx_stream = false;
+    }
+
+    if (idx_stream) {
+        // pool ordinals shift when several sequences share the cache (multiple seqs, separate streams or
+        //   pending stream copies from seq_cp) and the pooled array cannot follow for free: unsupported,
+        //   keep today's all-VRAM indexer cache
+        if (!(offload && type_k == GGML_TYPE_F16 && is_mla && hparams.indexer_kpool > 1 && n_stream == 1 && n_seq_max == 1)) {
+            LLAMA_LOG_WARN("%s: LLAMA_KV_STREAM_INDEXER ignored: needs f16 K, k-pool, offload and the unified single-sequence layout"
+                    " (got K=%s, kpool=%u, offload=%d, n_stream=%u, n_seq_max=%u) - the indexer cache stays in VRAM\n",
+                    __func__, ggml_type_name(type_k), hparams.indexer_kpool, (int) offload, n_stream, n_seq_max);
+            idx_stream = false;
+        }
+
+        // the host inputs are filled once per ubatch, so the cache may not mix streamed and VRAM layers:
+        //   check every (non-draft) layer the loop will include has the device's stream buffer, or fall back
+        if (idx_stream) {
+            for (uint32_t il = 0; idx_stream && il < n_layer; il++) {
+                if (!hparams.has_kv(il) || (filter && !filter(il)) || il >= hparams.n_layer()) {
+                    continue;
+                }
+
+                if (llama_kv_stream_buffer_type(model.dev_layer(il)) == nullptr) {
+                    LLAMA_LOG_WARN("%s: LLAMA_KV_STREAM_INDEXER ignored: layer %3d has no streamed-KV buffer"
+                            " (non-CUDA device) - the indexer cache stays in VRAM\n", __func__, (int) il);
+                    idx_stream = false;
+                }
+            }
+        }
+
+        if (idx_stream) {
+            // one pooled-key row per pool of kpool cells (the max is n_seq_max full sequences) plus a
+            //   small band of reserved slots above it: row idx_pool_base is the finite all-zero row the
+            //   padded pool_cells read, rows above take the padded scatters (never gathered, entries
+            //   beyond the band wrap - a shared dummy row only races unread garbage, see set_input_kpool)
+            const uint32_t n_pool_max = kv_size / hparams.indexer_kpool * n_seq_max;
+
+            GGML_ASSERT(n_pool_max + 1024u <= (uint32_t) INT32_MAX);
+
+            idx_pool_base = n_pool_max;
+            idx_pool_rows_ = GGML_PAD(n_pool_max + 1024u, 64u);
+        }
+    }
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -248,6 +309,7 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         bool streamed_this = false;
+        ggml_tensor * k_pool = nullptr;
 
         if (offload) {
             auto * dev = model.dev_layer(il);
@@ -275,6 +337,20 @@ llama_kv_cache::llama_kv_cache(
                     kv_stream_type_warned = true;
                 }
             }
+
+            // KV indexer streaming: the rows go to the same pinned host buffer and the pooled keys into
+            //   a VRAM array the graph reads (see kpool_access); the pre-check above guarantees the buffer
+            if (idx_stream && il < hparams.n_layer()) {
+                buft            = llama_kv_stream_buffer_type(dev);
+                streamed_this   = true;
+                idx_pool_stream = true;
+
+                // one pooled-key row per pool + dummy band, see the gate above the loop
+                ggml_context * ctx_pool = ctx_for_buft(ggml_backend_dev_buffer_type(dev));
+
+                k_pool = ggml_new_tensor_2d(ctx_pool, type_k, hparams.indexer_head_size, idx_pool_rows_);
+                ggml_format_name(k_pool, "cache_idx_pool_l%d", il);
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -294,8 +370,14 @@ llama_kv_cache::llama_kv_cache(
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
 
         if (streamed_this) {
-            kv_stream_layers++;
-            kv_stream_bytes += (k ? ggml_nbytes(k) : 0) + (v ? ggml_nbytes(v) : 0);
+            if (idx_stream) {
+                idx_stream_layers++;
+                idx_stream_bytes += (k ? ggml_nbytes(k) : 0);
+                idx_stream_vram_bytes += (k_pool ? ggml_nbytes(k_pool) : 0);
+            } else {
+                kv_stream_layers++;
+                kv_stream_bytes += (k ? ggml_nbytes(k) : 0) + (v ? ggml_nbytes(v) : 0);
+            }
         }
 
         std::vector<ggml_tensor *> k_stream;
@@ -308,7 +390,14 @@ llama_kv_cache::llama_kv_cache(
 
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, k_pool, });
+    }
+
+    if (idx_pool_stream) {
+        // the host inputs are filled once per ubatch, so a cache may not mix streamed and VRAM layers
+        for (const auto & layer : layers) {
+            GGML_ASSERT(layer.k_pool != nullptr && "LLAMA_KV_STREAM_INDEXER: partial indexer array allocation");
+        }
     }
 
     if (reuse) {
@@ -347,6 +436,14 @@ llama_kv_cache::llama_kv_cache(
                 __func__, kv_stream_layers, (float) kv_stream_bytes / (1024.0f * 1024.0f));
     } else if (kv_stream) {
         LLAMA_LOG_INFO("%s: KV streaming (LLAMA_KV_STREAM): no attention K/V streamed (f16 + offload + main-model layers only)\n", __func__);
+    }
+
+    if (idx_stream_layers > 0) {
+        LLAMA_LOG_INFO("%s: indexer streaming (LLAMA_KV_STREAM_INDEXER): %d indexer layer(s), %.2f MiB of f16 rows in the pinned host"
+                " buffer, %.2f MiB of VRAM pooled-key arrays\n",
+                __func__, idx_stream_layers,
+                (float) idx_stream_bytes / (1024.0f * 1024.0f),
+                (float) idx_stream_vram_bytes / (1024.0f * 1024.0f));
     }
 
     {
@@ -1368,6 +1465,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k;
+}
+
+ggml_tensor * llama_kv_cache::get_k_pool(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].k_pool;
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
@@ -3178,7 +3281,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : status(status) {}
 
 llama_kv_cache_context::llama_kv_cache_context(
-        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
+        llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), is_full(true) {
     n_kv = kv->get_size();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists

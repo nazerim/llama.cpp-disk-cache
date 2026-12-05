@@ -772,7 +772,7 @@ public:
     void set_input(const llama_ubatch * ubatch) override {
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+                              ubatch, new_pool_pos, new_pool_rows);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -797,14 +797,15 @@ public:
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
-    ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
+    ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key (pool ordinal with the VRAM array)
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
-    ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
+    ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into (null with the VRAM array)
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * new_pool_rows = nullptr; // I32 [n_new]          rows of the VRAM pool array (LLAMA_KV_STREAM_INDEXER)
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -847,9 +848,16 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->new_pool_idxs);
     // one view for all layers: each view of a host input is a separate upload
     inp->new_pool_flat = ggml_reshape_1d(ctx0, inp->new_pool_idxs, kpool*inp->n_new);
-    // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
-    inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, inp->n_new);
-    ggml_set_input(inp->new_pool_rep);
+    // without the array one scatter row per new pool, each a distinct rep row (see kpool_build_state);
+    // with the VRAM pool array the master is never scattered, so the rep input is skipped (an input no
+    // op reads gets no buffer) and new_pool_rows carries the pool rows instead
+    if (mctx_hyb->has_kpool_array()) {
+        inp->new_pool_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, inp->n_new);
+        ggml_set_input(inp->new_pool_rows);
+    } else {
+        inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, inp->n_new);
+        ggml_set_input(inp->new_pool_rep);
+    }
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
 
@@ -903,9 +911,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
 
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    // the fresh pooled keys scatter into the VRAM array by pool ordinal, or into the master's rep rows,
+    // then all n_pool are gathered: older pools come from the rows earlier ubatches wrote
+    kpool_cache.scatter_pooled(gf, pooled_new, inp_kpool->new_pool_rep, inp_kpool->new_pool_rows);
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -1052,8 +1060,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         return env_stream != nullptr && atoi(env_stream) != 0 && env_stage != nullptr && atoi(env_stage) != 0;
     }();
 
+    // env: LLAMA_KV_STREAM_STAGE_MAX=<cells> - with staging on, materialize K/V into VRAM only while the
+    //   live window (n_kv of the ubatch) fits in that many cells; larger windows take the unstaged path,
+    //   where rewriting the whole window per ubatch costs more than the tiled PCIe reads it avoids.
+    //   Unset or 0 = LLAMA_KV_STREAM_STAGE alone (stage every eligible ubatch). The reserve graph (the
+    //   full-cache context) always stages, so the compute-buffer reservation keeps covering every real
+    //   staged ubatch below the cutoff (it is the same size LLAMA_KV_STREAM_STAGE reserves today).
+    static const uint32_t kv_stream_stage_max = []() {
+        const char * env_stage_max = getenv("LLAMA_KV_STREAM_STAGE_MAX");
+        const int res = env_stage_max != nullptr ? atoi(env_stage_max) : 0;
+
+        if (kv_stream_stage) {
+            LLAMA_LOG_INFO("%s: KV streaming stage cutoff (LLAMA_KV_STREAM_STAGE_MAX): %d cells (0 = no cutoff)\n",
+                    __func__, res);
+        }
+
+        return res > 0 ? (uint32_t) res : 0u;
+    }();
+
     if (kv_stream_stage && cparams.flash_attn && n_tokens >= 32 && k->ne[3] == 1 &&
             k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && v->nb[1] <= v->nb[2] &&
+            (kv_stream_stage_max == 0 || mctx_cur->get_is_full() || (uint32_t) k->ne[2] <= kv_stream_stage_max) &&
             llama_kv_is_streamed_tensor(k) && llama_kv_is_streamed_tensor(v)) {
         static bool kv_stream_stage_logged = false;
         if (!kv_stream_stage_logged) {

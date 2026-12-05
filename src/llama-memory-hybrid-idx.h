@@ -137,17 +137,21 @@ public:
     class kpool_access {
     public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
-        ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
+        // scatters the fresh pooled keys into the master's rep rows (default) or into the VRAM
+        //   pooled-key array by pool ordinal (LLAMA_KV_STREAM_INDEXER), which gather_pooled then reads
+        void scatter_pooled(ggml_cgraph * gf, ggml_tensor * values, ggml_tensor * idxs, ggml_tensor * idxs_pool) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * k_pool, int64_t n_embd);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
+        // the VRAM pooled-key array, null when the indexer cache keeps its pooled column as the only copy
+        ggml_tensor  * pooled_arr;
     };
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
@@ -194,11 +198,15 @@ public:
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
+    // true when the indexer keeps its pooled keys in a VRAM array (env LLAMA_KV_STREAM_INDEXER, f16)
+    bool has_kpool_array() const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // new_pool_rows (I32 [n_new]): pool rows of the VRAM pool array (see has_kpool_array), null without it
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         ggml_tensor * new_pool_rows = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

@@ -68,7 +68,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
+            nullptr, filter_idx, nullptr, nullptr, "idx_", true);
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
@@ -584,10 +584,13 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
     return ns_ubatch[i_cur];
 }
 
-llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {
+llama_memory_hybrid_idx_context::kpool_access::kpool_access(
+        ggml_context * ctx, ggml_tensor * k, ggml_tensor * k_pool, int64_t n_embd) : ctx(ctx), pooled_arr(k_pool) {
     // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key
     const int64_t n_tok = k->ne[0] - n_embd;
     GGML_ASSERT(n_tok > 0 && n_tok % n_embd == 0);
+    // the pooled array mirrors the pooled column, so it must match its type and width for bit-identical scores
+    GGML_ASSERT(pooled_arr == nullptr || (pooled_arr->type == k->type && pooled_arr->ne[0] == n_embd));
 
     const int64_t n_cells = k->ne[1]*k->ne[2];
 
@@ -601,19 +604,40 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_key_gate(ggm
     return ggml_get_rows(ctx, key_gate, idxs);
 }
 
-ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const {
-    return ggml_set_rows(ctx, pooled, values, idxs);
+void llama_memory_hybrid_idx_context::kpool_access::scatter_pooled(
+        ggml_cgraph * gf, ggml_tensor * values, ggml_tensor * idxs, ggml_tensor * idxs_pool) const {
+    if (pooled_arr != nullptr) {
+        // compact path (LLAMA_KV_STREAM_INDEXER): the VRAM array is the authoritative pooled copy that
+        //   gather_pooled reads, so only it is written (new_pool_rep is not even created) - the streamed
+        //   host master keeps its pooled column at the zero that cpy_k leaves, as a restore re-pools every
+        //   live pool from the raw rows anyway. idxs_pool holds the pool ordinals (padded entries the
+        //   reserved dummy band), stable because the gate leaves a single sequence - see set_input_kpool.
+        GGML_ASSERT(idxs_pool != nullptr);
+
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, pooled_arr, values, idxs_pool));
+    } else {
+        // default path: the master's pooled column is the only copy (unchanged behaviour)
+        GGML_ASSERT(idxs != nullptr);
+
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, pooled, values, idxs));
+    }
 }
 
 ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_tensor * idxs) const {
-    return ggml_get_rows(ctx, pooled, idxs);
+    // with the VRAM array, idxs are pool ordinals and the hot gather never reads the streamed host master
+    return ggml_get_rows(ctx, pooled_arr != nullptr ? pooled_arr : pooled, idxs);
 }
 
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
-    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd);
+    // with LLAMA_KV_STREAM_INDEXER the master rows are on the host and get_k_pool returns the VRAM pool array
+    return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), mem->get_mem_idx()->get_k_pool(il), n_embd);
+}
+
+bool llama_memory_hybrid_idx_context::has_kpool_array() const {
+    return mem != nullptr && mem->get_mem_idx() != nullptr && mem->get_mem_idx()->has_k_pool();
 }
 
 // k-pool DSA indexer (glm5-next, qwen4exp QSA)
@@ -637,6 +661,8 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
 // A seq_* edit regroups the pools from the edited position on, so it stales them and the first ubatch of the next batch
 // rebuilds them from the still-valid key | gate rows, rewriting the (possibly different) rep rows.
 // Orphaned pooled slots are never cleared, a slot is only ever read through pool_cells, which follows the current grouping.
+// With the VRAM pool array (LLAMA_KV_STREAM_INDEXER) the pooled keys are stored per pool-row in the array
+//   (by ordinal) and that array is what gather_pooled reads; the host master keeps only the raw rows.
 void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & ubatch) {
     const auto & lay = mem->kpool_layout_get();
     auto & st = *kpool_st;
@@ -749,12 +775,36 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * new_pool_rows) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
+
+    // LLAMA_KV_STREAM_INDEXER: the master rows are streamed host memory, so the graph gathers pooled keys
+    //   from the VRAM array instead - by pool ordinal (ip_all), the row a pool is scattered to. That
+    //   ordinal is stable while a pool's members are, because the gate leaves exactly one sequence: the
+    //   ordinals are its pool indices, which appends only extend, and kpool_layout_update truncates and
+    //   kpool_build_state re-marks every pool at or after a seq_* edit / restore position (mem_idx_stale),
+    //   so a moved row is always re-scattered before it is next gathered. The padded scatter/gather rows
+    //   differ, see the dummy slot band at get_k_pool_base().
+    const bool k_pool  = mem->get_mem_idx()->has_k_pool();
+    const int  k_base  = (int) mem->get_mem_idx()->get_k_pool_base();
+    const int  k_rows  = (int) mem->get_mem_idx()->get_k_pool_rows();
+
+    // with the array the master is never scattered, so new_pool_rep is not created (an input no op reads
+    //   has no buffer bound) - the array input new_pool_rows takes its place, both indexed by pool row
+    GGML_ASSERT(k_pool == (new_pool_rep == nullptr));
+    GGML_ASSERT(!k_pool || new_pool_rows != nullptr);
+    if (!k_pool) {
+        // the graph always scatters the fresh pooled keys back into the cache, see build_qsa_sel
+        GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_rep->buffer));
+    }
+    if (new_pool_rows != nullptr) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_rows->buffer));
+        GGML_ASSERT(new_pool_rows->type == GGML_TYPE_I32);
+    }
 
     const uint32_t kpool = mem->get_kpool();
     const uint32_t n_kv  = get_idx()->get_n_kv();
@@ -777,12 +827,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
     GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
-    // the graph always scatters the fresh pooled keys back into the cache, see build_qsa_sel
-    GGML_ASSERT(new_pool_rep != nullptr && ggml_backend_buffer_is_host(new_pool_rep->buffer));
-    GGML_ASSERT(new_pool_rep->ne[0] == (int64_t) n_new_g);
+    GGML_ASSERT(new_pool_rep == nullptr || new_pool_rep->ne[0] == (int64_t) n_new_g); // required without the array
     if (new_pool_pos != nullptr) {
         GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_pos->buffer));
         GGML_ASSERT(new_pool_pos->ne[0] == 4*(int64_t) n_new_g);
+    }
+    if (new_pool_rows != nullptr) {
+        GGML_ASSERT(new_pool_rows->ne[0] == (int64_t) n_new_g);
     }
 
     const uint32_t kv_size = mem->get_mem_idx()->get_size();
@@ -848,16 +899,18 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     int32_t * pcell = (int32_t *) pool_cells->data;
     int32_t * pidx  = (int32_t *) pool_idxs->data;
     int32_t * nidx  = (int32_t *) new_pool_idxs->data;
-    int64_t * nrep  = (int64_t *) new_pool_rep->data;
+    int64_t * nrep  = new_pool_rep != nullptr ? (int64_t *) new_pool_rep->data : nullptr;
     int32_t * npos  = new_pool_pos != nullptr ? (int32_t *) new_pool_pos->data : nullptr;
+    int32_t * nrows = new_pool_rows != nullptr ? (int32_t *) new_pool_rows->data : nullptr;
 
     if (npos != nullptr) {
         std::fill(npos, npos + 4*n_new_g, 0);
     }
 
-    // the reps of all pools, the padded new entries must not write them
+    // the reps of all pools, the padded new entries must not write them; the array path scatters only the
+    //   VRAM array (padded rows go to its reserved dummy band), so no live-rep scan is needed there
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
+    std::vector<uint8_t> is_rep(!k_pool && n_new_g > n_new ? n_cells : 0, 0);
 
     uint32_t i_new  = 0;
     uint32_t ip_all = 0;
@@ -879,7 +932,14 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 for (uint32_t k = 0; k < kpool; ++k) {
                     nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
                 }
-                nrep[i_new] = gcell(sq, rep);
+                if (nrep != nullptr) {
+                    nrep[i_new] = gcell(sq, rep);
+                }
+                if (nrows != nullptr) {
+                    // the array is addressed by pool ordinal, see the block above the seq loop
+                    GGML_ASSERT(ip_all < (uint32_t) k_base);
+                    nrows[i_new] = (int32_t) ip_all;
+                }
                 if (npos != nullptr) {
                     // a pooled key is rotated to the M-RoPE position of its first member
                     const uint32_t c = sq.cells[j].second;
@@ -899,7 +959,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             const uint32_t ip = (uint32_t) pool_end.size();
             GGML_ASSERT(ip + 1 < n_pool);
 
-            pcell[ip] = (int32_t) gcell(sq, rep);
+            // the gather row: the pool's ordinal in the array, or its master rep cell (default path)
+            pcell[ip] = k_pool ? (int32_t) ip_all : (int32_t) gcell(sq, rep);
             for (uint32_t k = 0; k < kpool; ++k) {
                 pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
             }
@@ -911,10 +972,27 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     GGML_ASSERT(ip_all == st.n_pool_real && pool_end.size() == st.n_pool_ub);
 
     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
-    // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
+    // Default path: each entry takes its own cell (entries sharing one would race in the scatter), which
+    //   needs the live-rep bitmap. Compact path: the master is not scattered and the array band is never
+    //   read, so the padded indices only need to be in range and no bitmap is built.
     if (n_new_g > n_new) {
         int64_t pad_cell = 0;
         for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
+            if (k_pool) {
+                // compact path: no master scatter and the array's dummy band is never read, so the padded
+                //   entries only need in-range indices - wrapping repeats a dummy row, which races unread
+                //   garbage in the kernel, and gathers always read real rows or base (zero)
+                const int32_t band = (int32_t) (k_rows - (uint32_t) k_base) - 1;
+
+                GGML_ASSERT(band >= 2);
+
+                const int32_t src = (int32_t) (n_cells - 1 - pad_cell % n_cells); // any distinct raw row is fine
+                for (uint32_t k = 0; k < kpool; ++k) {
+                    nidx[(size_t) i*kpool + k] = src;
+                }
+                nrows[i] = k_base + 1 + (int32_t) ((uint32_t) pad_cell % (uint32_t) band);
+                continue;
+            }
             while (pad_cell < n_cells && is_rep[pad_cell]) {
                 ++pad_cell;
             }
@@ -928,7 +1006,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const uint32_t n_pool_real = (uint32_t) pool_end.size();
     for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
-        pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+        pcell[ip] = k_pool ? k_base : (int32_t) dummy_cell; // pool_cells always addresses the K storage or array
         for (uint32_t k = 0; k < kpool; ++k) {
             pidx[(size_t) ip*kpool + k] = sentinel;
         }
