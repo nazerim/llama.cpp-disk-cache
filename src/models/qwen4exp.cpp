@@ -1111,11 +1111,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         //   order: [cache view, view, copy node]. visit_parents adds every op != NONE tensor as a node
         //   (ggml.c:7552), so cont(view(x)) contributes two - all three kinds must, or node counts and the
         //   per-index plan comparison (ggml-alloc.c:1007-1050) diverge and every ubatch reallocates:
-        //   - reserve (full-cache ctx): truncated view + cont (chain start, and at every device switch) / dup of
-        //     the previous same-device layer's same-slot copy, sized min(N, kv): the dup consumes the previous
-        //     copy where it frees it - one node index after FA_L's position - so the plan lifetime covers the
-        //     real graphs' FA use (frees only happen via the parent-decrement, ggml-alloc.c:795-815) and at most
-        //     two pairs stay live per device
+        //   - reserve (full-cache ctx): truncated view + cont, sized min(N, kv), consumed by FA exactly like
+        //     the staged graphs' copies (unconsumed copies would leave the plan's FA source slots at
+        //     buffer_id = -1 and reject the real graphs' conts - the measured 128 reallocs)
         //   - real staged: identity view + cont (bit-identical data path to the plain cont)
         //   - real unstaged: two nested identity views (aliases allocate nothing, ggml-alloc.c:858)
         // Without a cutoff the graphs stay exactly as committed: [cache view, cont] staged/reserve,
@@ -1129,30 +1127,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             cb(v, "kv_stream_stage_v", il);
             ggml_build_forward_expand(gf, v);
         } else if (mctx_cur->get_is_full()) {
+            // option C, reserve graph: FA consumes the capped copies here (existing CONT -> permute -> FA path,
+            //   cropped only at the views), so the plan's FA-side source slots are real allocations - the
+            //   allocator rejects an allocated src against a view-recorded slot (buffer_id = -1,
+            //   ggml-alloc.c:868-878, 995-1004, 1033-1042), which is what made the unconsumed copies leak
+            //   and realloc. Slot pattern [cache view, view, cont] matches the staged graphs' [view, idv, cont]
+            //   and the unstaged graphs' [view, idv, idv]; the copies free at their PERMUTE consumers exactly
+            //   like in the staged graphs - no chain state, correct lifetimes, node count unchanged
             const int64_t n_stage = std::min<int64_t>((int64_t) kv_stream_stage_max, k->ne[2]);
 
-            for (int i = 0; i < 2; ++i) {
-                ggml_tensor * t = (i == 0) ? k : v;
-                ggml_tensor ** chain = (i == 0) ? &kv_stage_chain_k : &kv_stage_chain_v;
-                ggml_backend_buffer_type_t * chain_buft = (i == 0) ? &kv_stage_chain_k_buft : &kv_stage_chain_v_buft;
+            k = ggml_cont(ctx0, ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], n_stage, k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0));
+            ggml_build_forward_expand(gf, k);
 
-                ggml_tensor * tv = ggml_view_4d(ctx0, t, t->ne[0], t->ne[1], n_stage, t->ne[3], t->nb[1], t->nb[2], t->nb[3], 0);
-                ggml_build_forward_expand(gf, tv);
-
-                // the sched places a node on the backend of its inputs' buffer (ggml-backend.cpp:1319-1328), so the
-                //   chain may only link layers on the same device: a dup of a foreign device's copy would be
-                //   assigned there and differ from the real graph's cont (placed on this layer's device) in
-                //   node_backend_ids -> realloc via backend_ids_changed. The per-device KVStream bufts are the
-                //   key; on a device switch (or an unresolvable buffer) a fresh cont starts the chain instead,
-                //   which keeps the [view, view, copy] node pattern identical
-                const ggml_tensor * root = t->view_src ? t->view_src : t;
-                const ggml_backend_buffer_type_t tb = root->buffer ? ggml_backend_buffer_get_type(root->buffer) : nullptr;
-
-                *chain = (*chain && tb != nullptr && tb == *chain_buft) ? ggml_dup(ctx0, *chain) : ggml_cont(ctx0, tv);
-                *chain_buft = tb;
-
-                ggml_build_forward_expand(gf, *chain);
-            }
+            v = ggml_cont(ctx0, ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], n_stage, v->ne[3], v->nb[1], v->nb[2], v->nb[3], 0));
+            ggml_build_forward_expand(gf, v);
         } else {
             k = ggml_cont(ctx0, ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0));
             cb(k, "kv_stream_stage_k", il);
@@ -1176,6 +1164,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             ggml_build_forward_expand(gf, ggml_view_4d(ctx0, ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0), k->ne[0], k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0));
             ggml_build_forward_expand(gf, ggml_view_4d(ctx0, ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], 0), v->ne[0], v->ne[1], v->ne[2], v->ne[3], v->nb[1], v->nb[2], v->nb[3], 0));
         }
+    }
+
+    // the mask alias for cutoff graphs: FA demands a contiguous mask matching K's row count (ggml.c
+    //   ggml_flash_attn_ext_impl / the fattn gate), and the reserve graph's K copy is capped to n_stage rows,
+    //   so alias the dense leading block of the full-sized sel allocation (no new memory, never computed in
+    //   the reserve). In the live graphs k->ne[2] == sel->ne[0] and the same construction is an identity view;
+    //   either way it occupies one node slot in every graph kind, so the mask positions stay aligned
+    if (stage_possible && kv_stream_stage_max != 0) {
+        sel = ggml_view_2d(ctx0, sel, k->ne[2], sel->ne[1], ggml_element_size(sel)*k->ne[2], 0);
     }
 
     // the selection replaces the kq_mask: split it into the streams of the K view
