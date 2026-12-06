@@ -2571,6 +2571,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(weights, "ffn_moe_weights_scaled", il);
     }
 
+    // LLAMA_DUMP_ROUTING (see llama_routing_dump in llama-context.cpp): name the final router weights, the last node of
+    // the fused topk-moe chain, so that the eval callback stops right after the chain; unset = the graph is unchanged
+    static const bool dump_routing = getenv("LLAMA_DUMP_ROUTING") != nullptr;
+    if (dump_routing) {
+        ggml_format_name(weights, "ffn_moe_route-%d", il);
+    }
+
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
 

@@ -17,11 +17,135 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+
+//
+// LLAMA_DUMP_ROUTING=<path>: the MoE router top-k ids and weights per layer per token, for routing-identity tests.
+// Off (no callback, no extra tensors, no sync) when unset.  Only the default context of a process writes (an MTP
+// draft context does not), only the main layers 0..n_layer()-1; each default context that allocates (not the no_alloc
+// contexts of memory fitting) truncates the files when it is created, and the user's own cb_eval takes precedence.
+// Two files:
+//   <path>      Strata's --dump-routing format, headerless, little-endian, one record per (layer, token):
+//                 int32 layer, int32 k, k x int32 expert ids, k x float32 weights
+//               ids are in the router's top-k order; the weights are the ones the experts are mixed with (after the
+//               normalization and scale of build_moe_ffn).  Records come per ubatch, layer by layer, the tokens of a
+//               layer in ubatch order, which is the order Strata writes a window in.
+//   <path>.pos  one record per record of <path>: int32 absolute position, int32 seq_id (first seq of the token);
+//               position -1 when the layer's rows cannot be mapped to ubatch tokens.
+// The last main layer can run on the output rows only (inp_out_ids): then its records are the output tokens only.
+// Mechanism: build_moe_ffn names the final router weights "ffn_moe_route-<il>" when the variable is set; the sched
+// eval callback asks for those nodes only, so each layer's graph view ends right after the fused topk-moe chain.
+//
+struct llama_routing_dump {
+    FILE * f   = nullptr;
+    FILE * fp  = nullptr;
+    int    n_layer = 0;
+
+    std::vector<int32_t> pos;     // per ubatch token
+    std::vector<int32_t> seq;
+    std::vector<int32_t> out_idx; // ubatch indices of the output tokens, in order
+
+    std::vector<char>    buf;
+    std::vector<int32_t> rec;
+
+    ~llama_routing_dump() {
+        if (f)  { fclose(f); }
+        if (fp) { fclose(fp); }
+    }
+
+    void set_ubatch(const llama_ubatch & ub) {
+        pos.resize(ub.n_tokens);
+        seq.resize(ub.n_tokens);
+        out_idx.clear();
+        for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+            pos[i] = ub.pos ? ub.pos[i] : -1;
+            seq[i] = (ub.seq_id && ub.n_seq_id && ub.n_seq_id[i] > 0) ? ub.seq_id[i][0] : -1;
+            if (ub.output && ub.output[i]) {
+                out_idx.push_back((int32_t) i);
+            }
+        }
+    }
+
+    static const ggml_tensor * find_ids(const ggml_tensor * t, int depth) {
+        if (t == nullptr || depth > 8) {
+            return nullptr;
+        }
+        if (t->op == GGML_OP_GET_ROWS && t->src[1] && t->src[1]->type == GGML_TYPE_I32) {
+            return t->src[1];
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (const ggml_tensor * r = find_ids(t->src[i], depth + 1)) {
+                return r;
+            }
+        }
+        return nullptr;
+    }
+
+    static bool cb(ggml_tensor * t, bool ask, void * user_data) {
+        static const char prefix[] = "ffn_moe_route-";
+        if (strncmp(t->name, prefix, sizeof(prefix) - 1) != 0) {
+            return ask ? false : true;
+        }
+        if (ask) {
+            return true;
+        }
+        auto * d = static_cast<llama_routing_dump *>(user_data);
+        const int il = atoi(t->name + sizeof(prefix) - 1);
+        const ggml_tensor * ids = find_ids(t, 0);
+        if (il < 0 || il >= d->n_layer || ids == nullptr || t->type != GGML_TYPE_F32) {
+            return true;
+        }
+        const int64_t k     = ids->ne[0];
+        const int64_t n_tok = ids->ne[1];
+        if (n_tok <= 0 || ggml_nelements(t) != k * n_tok) {
+            return true;
+        }
+
+        // ids: a strided view of the argsort (row stride nb[1]); weights: contiguous [k, n_tok] in the norm path
+        const size_t ids_span = ggml_nbytes(ids);
+        const size_t w_span   = ggml_nbytes(t);
+        d->buf.resize(ids_span + w_span);
+        ggml_backend_tensor_get(ids, d->buf.data(), 0, ids_span);
+        ggml_backend_tensor_get(t, d->buf.data() + ids_span, 0, w_span);
+        const char * pi = d->buf.data();
+        const char * pw = d->buf.data() + ids_span;
+        const bool   wc = ggml_is_contiguous(t);
+
+        // map the layer's rows to ubatch tokens: all of them, or the output rows of a cropped last layer
+        const int64_t n_ub = (int64_t) d->pos.size();
+        const bool all = n_tok == n_ub;
+        const bool out = !all && n_tok == (int64_t) d->out_idx.size();
+
+        d->rec.resize(2 + 2*k);
+        for (int64_t j = 0; j < n_tok; ++j) {
+            d->rec[0] = il;
+            d->rec[1] = (int32_t) k;
+            memcpy(d->rec.data() + 2, pi + j*ids->nb[1], k*sizeof(int32_t));
+            if (wc) {
+                memcpy(d->rec.data() + 2 + k, pw + j*k*sizeof(float), k*sizeof(float));
+            } else {
+                // [1, k, n_tok] or [k, n_tok] with its own strides
+                const size_t se = t->ne[0] == 1 ? t->nb[1] : t->nb[0];
+                const size_t st = t->ne[0] == 1 ? t->nb[2] : t->nb[1];
+                for (int64_t e = 0; e < k; ++e) {
+                    memcpy(d->rec.data() + 2 + k + e, pw + j*st + e*se, sizeof(float));
+                }
+            }
+            fwrite(d->rec.data(), sizeof(int32_t), d->rec.size(), d->f);
+
+            const int64_t u = all ? j : (out ? d->out_idx[j] : -1);
+            const int32_t ps[2] = { u >= 0 ? d->pos[u] : -1, u >= 0 ? d->seq[u] : -1 };
+            fwrite(ps, sizeof(ps), 1, d->fp);
+        }
+        return true;
+    }
+};
 
 //
 // llama_context
@@ -231,6 +355,22 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
+
+    if (const char * path = getenv("LLAMA_DUMP_ROUTING");
+            path && *path && cparams.cb_eval == nullptr && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc()) {
+        auto d = std::make_unique<llama_routing_dump>();
+        d->n_layer = (int) hparams.n_layer();
+        d->f  = fopen(path, "wb");
+        d->fp = fopen((std::string(path) + ".pos").c_str(), "wb");
+        if (d->f && d->fp) {
+            LLAMA_LOG_INFO("%s: LLAMA_DUMP_ROUTING: writing the router top-k of layers 0..%d to %s (+ .pos)\n", __func__, d->n_layer - 1, path);
+            routing_dump = std::move(d);
+            cparams.cb_eval           = llama_routing_dump::cb;
+            cparams.cb_eval_user_data = routing_dump.get();
+        } else {
+            LLAMA_LOG_ERROR("%s: LLAMA_DUMP_ROUTING: cannot write %s\n", __func__, path);
+        }
+    }
 
     cparams.ctx_other = nullptr;
 
@@ -1875,7 +2015,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    if (routing_dump) {
+        routing_dump->set_ubatch(ubatch);
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+
+    if (routing_dump) {
+        // the callback runs inside the compute, which the eval callback makes synchronous; flush so a killed server keeps it
+        fflush(routing_dump->f);
+        fflush(routing_dump->fp);
+    }
+
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
