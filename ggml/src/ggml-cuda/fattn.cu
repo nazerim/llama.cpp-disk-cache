@@ -5,6 +5,11 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 
+#include <cstdlib>
+#include <mutex>
+#include <set>
+#include <tuple>
+
 #if !defined(GGML_USE_MUSA)
 
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
@@ -921,7 +926,33 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+
+    static const bool fa_trace = [] { const char * e = getenv("LLAMA_FA_TRACE"); return e && *e; }();
+
+    const int device = ggml_cuda_get_device();
+    const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+
+    if (fa_trace) {
+        const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2], * kv_rows = dst->src[5];
+        const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
+
+        static std::mutex m;
+        static std::set<std::tuple<int,int,int,int,bool,int64_t>> seen;   // KV length is printed, not keyed: it grows every token
+
+        const auto key = std::make_tuple(device,(int)kernel,(int)K->type,(int)V->type,!!kv_rows,Q->ne[1]);
+        std::lock_guard<std::mutex> lock(m);
+        if (seen.insert(key).second) {
+            const char * name =
+                kernel == BEST_FATTN_KERNEL_TILE ? "BEST_FATTN_KERNEL_TILE" :
+                kernel == BEST_FATTN_KERNEL_VEC ? "BEST_FATTN_KERNEL_VEC" :
+                kernel == BEST_FATTN_KERNEL_MMA_F16 ? "BEST_FATTN_KERNEL_MMA_F16" : "BEST_FATTN_KERNEL_NONE";
+            GGML_LOG_INFO("FA_TRACE device=%d,kernel=%s,k_type=%s,v_type=%s,kv_rows=%d,n_queries=%lld,kv_len=%lld\n",
+                device,name,ggml_type_name(K->type),ggml_type_name(V->type),!!kv_rows,
+                (long long)Q->ne[1],(long long)n_kv);
+        }
+    }
+
+    switch (kernel) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
