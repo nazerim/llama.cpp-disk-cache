@@ -148,6 +148,85 @@ struct llama_routing_dump {
 };
 
 //
+// LLAMA_QSA_SEL_DUMP=<path>: the QSA selection (qwen4exp lightning indexer top-k) per attention layer per query row of
+// the decode ubatches (n_tokens <= 4: plain decode and MTP verify; prefill is skipped), for page-reuse studies
+// (win/bench/sel_reuse.py). Off (no callback, graph unchanged) when unset; same rules as LLAMA_DUMP_ROUTING (default
+// context only, truncates on create, the user's cb_eval and LLAMA_DUMP_ROUTING take precedence). The node is the
+// "indexer_top_k-<il>" of build_qsa_sel_win, shared by the f16 streaming and the A1 (LLAMA_QSA_KV_ROWS) paths.
+// File: 8-byte magic "QSASEL1\0", then headerless little-endian records:
+//   int32 layer, int32 pos, int32 seq, int32 n_tokens (of the ubatch), int32 kpool,
+//   int32 n_pool (allocated score width of the graph, padding included), int32 nv (this query's visible pooled
+//   blocks: score > -inf, pools 0..nv-1), int32 n, n x int32 pool ordinals, ascending, live picks only (score > -inf)
+// Pool ordinal j = the kpool cells j*kpool .. j*kpool+kpool-1 of the sequence in order (kpool_by_order). Every token
+// also attends the incomplete tail block (ordinal nv, not listed). Its live length is not recorded. Rejected MTP
+// drafts appear too: later records for the same (layer, pos) supersede earlier ones.
+//
+struct llama_qsa_sel_dump {
+    FILE *  f = nullptr;
+    int     n_layer = 0;
+    int32_t kpool   = 0; // hparams.indexer_kpool
+    std::vector<int32_t> pos;
+    std::vector<int32_t> seq;
+    std::vector<int32_t> ids;
+    std::vector<float>   score;
+    std::vector<int32_t> rec;
+
+    ~llama_qsa_sel_dump() {
+        if (f) { fclose(f); }
+    }
+
+    void set_ubatch(const llama_ubatch & ub) {
+        pos.resize(ub.n_tokens);
+        seq.resize(ub.n_tokens);
+        for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+            pos[i] = ub.pos ? ub.pos[i] : -1;
+            seq[i] = (ub.seq_id && ub.n_seq_id && ub.n_seq_id[i] > 0) ? ub.seq_id[i][0] : -1;
+        }
+    }
+
+    static bool cb(ggml_tensor * t, bool ask, void * user_data) {
+        static const char prefix[] = "indexer_top_k-";
+        auto * d = static_cast<llama_qsa_sel_dump *>(user_data);
+        if (strncmp(t->name, prefix, sizeof(prefix) - 1) != 0 || d->pos.size() > 4) {
+            return ask ? false : true;
+        }
+        if (ask) {
+            return true;
+        }
+        const int il = atoi(t->name + sizeof(prefix) - 1);
+        const ggml_tensor * s = t->src[0]; // the indexer score [n_pool, n_tok]
+        const int64_t k = t->ne[0], n_tok = t->ne[1], n_pool = s ? s->ne[0] : 0;
+        if (il < 0 || il >= d->n_layer || t->op != GGML_OP_TOP_K || t->type != GGML_TYPE_I32 || s == nullptr ||
+                s->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_is_contiguous(s) ||
+                s->ne[1] != n_tok || n_tok != (int64_t) d->pos.size()) {
+            return true;
+        }
+        d->ids.resize(k*n_tok);
+        d->score.resize(n_pool*n_tok);
+        ggml_backend_tensor_get(t, d->ids.data(),   0, ggml_nbytes(t));
+        ggml_backend_tensor_get(s, d->score.data(), 0, ggml_nbytes(s));
+        for (int64_t j = 0; j < n_tok; ++j) {
+            // the graph masks an invisible pool of this query to -inf in its score row (padding, other queries' span)
+            int32_t nv = 0;
+            for (int64_t p = 0; p < n_pool; ++p) {
+                nv += d->score[j*n_pool + p] != -INFINITY;
+            }
+            d->rec.assign({ il, d->pos[j], d->seq[j], (int32_t) n_tok, d->kpool, (int32_t) n_pool, nv, 0 });
+            for (int64_t e = 0; e < k; ++e) {
+                const int32_t p = d->ids[j*k + e];
+                if (p >= 0 && p < n_pool && d->score[j*n_pool + p] != -INFINITY) {
+                    d->rec.push_back(p);
+                }
+            }
+            std::sort(d->rec.begin() + 8, d->rec.end());
+            d->rec[7] = (int32_t) d->rec.size() - 8;
+            fwrite(d->rec.data(), sizeof(int32_t), d->rec.size(), d->f);
+        }
+        return true;
+    }
+};
+
+//
 // llama_context
 //
 
@@ -369,6 +448,23 @@ llama_context::llama_context(
             cparams.cb_eval_user_data = routing_dump.get();
         } else {
             LLAMA_LOG_ERROR("%s: LLAMA_DUMP_ROUTING: cannot write %s\n", __func__, path);
+        }
+    }
+
+    if (const char * path = getenv("LLAMA_QSA_SEL_DUMP");
+            path && *path && cparams.cb_eval == nullptr && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() &&
+            hparams.indexer_kpool > 0) {
+        auto d = std::make_unique<llama_qsa_sel_dump>();
+        d->n_layer = (int) hparams.n_layer();
+        d->kpool   = (int32_t) hparams.indexer_kpool;
+        d->f       = fopen(path, "wb");
+        if (d->f && fwrite("QSASEL1", 1, 8, d->f) == 8) {
+            LLAMA_LOG_INFO("%s: LLAMA_QSA_SEL_DUMP: writing the decode QSA selections (kpool %d) to %s\n", __func__, d->kpool, path);
+            qsa_sel_dump = std::move(d);
+            cparams.cb_eval           = llama_qsa_sel_dump::cb;
+            cparams.cb_eval_user_data = qsa_sel_dump.get();
+        } else {
+            LLAMA_LOG_ERROR("%s: LLAMA_QSA_SEL_DUMP: cannot write %s\n", __func__, path);
         }
     }
 
@@ -2018,6 +2114,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (routing_dump) {
         routing_dump->set_ubatch(ubatch);
     }
+    if (qsa_sel_dump) {
+        qsa_sel_dump->set_ubatch(ubatch);
+    }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
 
@@ -2025,6 +2124,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // the callback runs inside the compute, which the eval callback makes synchronous; flush so a killed server keeps it
         fflush(routing_dump->f);
         fflush(routing_dump->fp);
+    }
+    if (qsa_sel_dump) {
+        fflush(qsa_sel_dump->f);
     }
 
     if (status != GGML_STATUS_SUCCESS) {

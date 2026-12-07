@@ -43,6 +43,7 @@ struct llama_memory_buffer {
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
 struct llama_routing_dump; // LLAMA_DUMP_ROUTING, llama-context.cpp
+struct llama_qsa_sel_dump; // LLAMA_QSA_SEL_DUMP, llama-context.cpp
 
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
@@ -354,6 +355,8 @@ private:
 
     // LLAMA_DUMP_ROUTING=<path>: router top-k dump, null when unset (llama-context.cpp)
     std::unique_ptr<llama_routing_dump> routing_dump;
+    // LLAMA_QSA_SEL_DUMP=<path>: decode QSA selection dump, null when unset (llama-context.cpp)
+    std::unique_ptr<llama_qsa_sel_dump> qsa_sel_dump;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
